@@ -15,17 +15,17 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  title: "TrackAhead – Real-Time Sydney Transit Planner",
+  title: "HubHop - Real-Time Sydney Transit Planner",
   description:
-    "Plan your Sydney public transport journeys in real time with TrackAhead. Integrated with Transport for NSW Trip Planner API for live train, bus, and ferry data.",
+    "Plan your Sydney public transport journeys in real time with HubHop. Integrated with Transport for NSW Trip Planner API for live train, bus, and ferry data.",
   keywords: [
     "Sydney transit",
     "TfNSW",
     "train tracker",
     "public transport planner",
-    "TrackAhead",
+    "HubHop",
   ],
-  authors: [{ name: "TrackAhead" }],
+  authors: [{ name: "HubHop" }],
 };
 
 export default function RootLayout({

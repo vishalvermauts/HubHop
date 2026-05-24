@@ -56,7 +56,7 @@ export default function HomePage() {
           cache: forceRefresh ? "no-store" : "default",
         });
         if (!res.ok) throw new Error("API returned status " + res.status);
-        const mode = res.headers.get("X-TrackAhead-Mode");
+        const mode = res.headers.get("X-HubHop-Mode");
         setIsMockMode(mode === "mock" || mode === "mock-fallback");
         const data: TripResponse = await res.json();
         setJourneys(data.journeys ?? []);
@@ -197,7 +197,7 @@ export default function HomePage() {
             </div>
             <div>
               <h1 className="text-base font-bold tracking-tight gradient-text">
-                TrackAhead
+                HubHop
               </h1>
               <p className="text-[10px] text-zinc-600 -mt-0.5">Sydney Transit Planner</p>
             </div>
@@ -307,7 +307,7 @@ export default function HomePage() {
       <footer className="relative z-10 border-t border-zinc-800/50 mt-16 py-6">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2">
           <p className="text-xs text-zinc-700">
-            TrackAhead — Powered by{" "}
+            HubHop — Powered by{" "}
             <span className="text-zinc-500">Transport for NSW Trip Planner API</span>
           </p>
           <p className="text-xs text-zinc-700">

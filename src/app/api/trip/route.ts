@@ -27,7 +27,7 @@ export async function GET(req: NextRequest) {
 
   if (isKeyMissing()) {
     const mock = getMockTrip(originId, destinationId);
-    return NextResponse.json(mock, { headers: { "X-TrackAhead-Mode": "mock" } });
+    return NextResponse.json(mock, { headers: { "X-HubHop-Mode": "mock" } });
   }
 
   const apiKey = process.env.TFNSW_API_KEY;
