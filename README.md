@@ -1,36 +1,89 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# HubHop 🚆
+**Real-Time Sydney Transit Planner & Telemetry Dashboard**
 
-## Getting Started
+HubHop is a high-performance, real-time transit routing application built for the Transport for NSW (TfNSW) network. It moves beyond standard scheduled routing by tapping directly into the absolute source of truth: the raw, binary **GTFS-Realtime Protocol Buffer stream**. 
 
-First, run the development server:
+This allows HubHop to track trains and transit services across Sydney with sub-minute precision, catching micro-adjustments and delays instantly as they happen on the tracks.
 
+---
+
+## ⚡ Core Features
+
+- **True Real-Time Telemetry:** Bypasses heavily cached JSON wrappers to decode the live TfNSW GTFS-Realtime binary stream directly on the edge.
+- **Adaptive String Calibration:** Uses a custom prefix/suffix wildcard matching net to flawlessly link static Trip Planner API scheduled paths to their actively tracking sensor nodes, eliminating data drift.
+- **Resilient Fallback Architecture:** Network timeouts from the TfNSW gateway are gracefully caught to prevent UI flashing. If the API key is missing or invalid, the app autonomously drops into a safe, localized **Demo Mode**.
+- **Modern UI/UX:** Built with React & Tailwind CSS for a sleek, responsive, and dark-mode-first aesthetic.
+
+---
+
+## 🛠️ Technology Stack
+
+- **Framework:** [Next.js 15+](https://nextjs.org/) (App Router, React Server Components)
+- **Language:** TypeScript
+- **Styling:** Tailwind CSS (with Lucide React icons)
+- **Data Decoding:** `gtfs-realtime-bindings` (for parsing binary Protocol Buffers)
+- **Data Source:** [TfNSW Open Data Hub](https://opendata.transport.nsw.gov.au/) 
+  - Trip Planner API (`/v1/tp/trip`)
+  - GTFS-Realtime API (`/v2/gtfs/realtime/sydneytrains`)
+
+---
+
+## 🧠 Architecture Overview
+
+HubHop operates on a **Hybrid Orchestration Pipeline**:
+1. **The Pathfinder:** The frontend pings the backend with an origin and destination. The backend queries the TfNSW Trip Planner API to calculate the absolute optimal scheduled route.
+2. **The Telemetry Stream:** Simultaneously, the backend downloads the live binary GTFS-Realtime array from the Sydney Trains network.
+3. **The Fusion:** The app decodes the binary array and dynamically cross-references platform IDs and immutable tracking strings to fuse the real-time delay integers directly into the scheduled Pathfinder UI before sending it back to the client.
+
+---
+
+## 🚀 Getting Started
+
+Follow these instructions to run HubHop on your local machine.
+
+### Prerequisites
+- Node.js 18.x or later
+- npm or yarn
+- A free API key from the [TfNSW Open Data Hub](https://opendata.transport.nsw.gov.au/)
+
+### 1. Clone the Repository
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+git clone https://github.com/vishalvermauts/HubHop.git
+cd HubHop
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+### 2. Install Dependencies
+```bash
+npm install
+```
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+### 3. Configure Environment Variables
+Create a `.env.local` file in the root of the project and add your TfNSW API Key:
+```env
+# .env.local
+TFNSW_API_KEY=your_actual_tfnsw_open_data_token_here
+```
+*(If you leave this out or use a placeholder, the app will automatically run in Demo Mode).*
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+### 4. Run the Development Server
+```bash
+npm run dev
+```
 
-## Learn More
+Open [http://localhost:3000](http://localhost:3000) with your browser to see the result. The page auto-updates as you edit the files.
 
-To learn more about Next.js, take a look at the following resources:
+---
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## 🚢 Deployment
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+The easiest way to deploy HubHop is using the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme).
 
-## Deploy on Vercel
+1. Push your code to GitHub.
+2. Import the project into Vercel.
+3. Add your `TFNSW_API_KEY` to the Vercel Environment Variables.
+4. Hit Deploy! 
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+*(Because HubHop uses Next.js `force-dynamic` API routes, your telemetry wrapper will run seamlessly on Vercel's Edge/Serverless functions).*
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+---
+*Built with precision for the Sydney transit network.*
