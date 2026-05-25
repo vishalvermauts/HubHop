@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { getLineBadgeStyle } from "@/utils/transit";
+import { getRouteStyle } from "@/utils/transitStyles";
 import type { Transportation } from "@/types/tfnsw";
 
 interface LegBadgeProps {
@@ -10,7 +10,11 @@ interface LegBadgeProps {
 }
 
 export function LegBadge({ transportation, size = "md" }: LegBadgeProps) {
-  const style = getLineBadgeStyle(transportation);
+  const routeStyle = getRouteStyle(
+    transportation?.disassembledName || transportation?.number, 
+    transportation?.product?.class,
+    transportation?.name
+  );
   const sizeClass =
     size === "sm"
       ? "text-[10px] px-1.5 py-0.5"
@@ -18,10 +22,11 @@ export function LegBadge({ transportation, size = "md" }: LegBadgeProps) {
 
   return (
     <span
-      className={`inline-flex items-center rounded-md border ${style.bg} ${style.text} ${style.border} ${sizeClass} tracking-wide font-bold shadow-sm`}
-      title={transportation?.name || style.label}
+      className={`inline-flex items-center rounded-md border border-zinc-700/50 ${sizeClass} tracking-wide font-bold shadow-sm`}
+      style={{ backgroundColor: routeStyle.background, color: routeStyle.text }}
+      title={transportation?.name || routeStyle.displayName}
     >
-      {style.label}
+      {routeStyle.displayName}
     </span>
   );
 }

@@ -332,13 +332,34 @@ export function getTransferStopName(
 // ── Filtering ────────────────────────────────────────────────────────────────
 
 /**
- * Filter legs to only transit legs (non-walking).
+ * Filter legs to only transit legs (non-walking and non-ghost).
  */
 export function getTransitLegs(legs: TripLeg[]): TripLeg[] {
-  return legs.filter(
-    (leg) =>
-      leg.transportation &&
-      leg.transportation.product?.class !== 100 &&
-      !( leg.transportation.name || "").toLowerCase().includes("walk")
-  );
+  return legs.filter((leg) => {
+    if (!leg.transportation) return false;
+    
+    // Explicit walking filters (100 = Walk, 99 = Footpath/Interchange)
+    const productClass = leg.transportation.product?.class;
+    if (productClass === 100 || productClass === 99) return false;
+    
+    const transportName = (leg.transportation.name || "").toLowerCase();
+    const productName = (leg.transportation.product?.name || "").toLowerCase();
+    if (transportName.includes("walk") || productName.includes("footpath") || productName.includes("walk")) {
+      return false;
+    }
+
+    // Prune API ghost/transfer legs that have zero identifiers
+    const hasProductClass = leg.transportation.product?.class !== undefined;
+    const hasNameOrNumber = Boolean(
+      leg.transportation.name || 
+      leg.transportation.number || 
+      leg.transportation.disassembledName
+    );
+    
+    if (!hasProductClass && !hasNameOrNumber) {
+      return false;
+    }
+
+    return true;
+  });
 }

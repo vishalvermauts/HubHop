@@ -12,6 +12,8 @@ import {
   getLegDelayMinutes,
   getTransitLegs,
 } from "@/utils/transit";
+import { formatTimeRemaining } from "@/utils/timeFormatters";
+import { calculateOpalFare } from "@/utils/opalCalculator";
 import type { Journey } from "@/types/tfnsw";
 
 interface ConnectionMatrixProps {
@@ -60,6 +62,18 @@ function JourneyCard({
   const transitLegs = getTransitLegs(journey.legs);
   const hasTransfer = (journey.interchanges ?? 0) > 0 || transitLegs.length > 1;
 
+  const firstLeg = journey.legs[0];
+  const lastLeg = journey.legs[journey.legs.length - 1];
+
+  const rawDepartureIso = firstLeg?.origin.departureTimeEstimated || firstLeg?.origin.departureTimePlanned || "";
+  const relativeDepartsIn = formatTimeRemaining(rawDepartureIso);
+
+  const fareResult = calculateOpalFare(
+    firstLeg?.origin.name,
+    lastLeg?.destination.name,
+    rawDepartureIso
+  );
+
   return (
     <div
       className="group relative rounded-2xl border border-zinc-800 bg-zinc-900/50
@@ -79,22 +93,53 @@ function JourneyCard({
       </div>
 
       {/* Time row */}
-      <div className="flex items-center gap-3">
+      <div className="flex items-center justify-between w-full">
         <div className="text-2xl font-bold text-zinc-100 tabular-nums tracking-tight">
           {depTime}
         </div>
-        <div className="flex items-center gap-2 text-zinc-600">
-          <div className="h-px flex-1 min-w-[24px] bg-zinc-700" />
-          <ArrowRight size={14} />
+        
+        {/* Centered Divider with Departs In */}
+        <div className="flex flex-col items-center justify-center flex-1 px-6 mt-1">
+          {relativeDepartsIn && (
+            <span suppressHydrationWarning className="text-[10px] font-bold text-blue-400 tracking-wider mb-1.5 uppercase">
+              {relativeDepartsIn}
+            </span>
+          )}
+          <div className="flex items-center gap-2 text-zinc-600 w-full opacity-60">
+            <div className="h-px flex-1 bg-zinc-700" />
+            <ArrowRight size={14} className="flex-shrink-0" />
+            <div className="h-px flex-1 bg-zinc-700" />
+          </div>
         </div>
+
         <div className="text-2xl font-bold text-zinc-100 tabular-nums tracking-tight">
           {arrTime}
         </div>
-        <div className="ml-auto flex items-center gap-1.5 text-zinc-400 bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5">
-          <Clock size={12} className="text-zinc-500" />
-          <span className="text-xs font-semibold tabular-nums">{duration} min</span>
+
+        <div className="ml-6 flex flex-col items-end gap-1 text-zinc-400">
+          <div className="flex items-center gap-1.5 bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5">
+            <Clock size={12} className="text-zinc-500" />
+            <span className="text-xs font-semibold tabular-nums">{duration} min</span>
+          </div>
         </div>
       </div>
+
+      {/* Opal Fare Row */}
+      {fareResult && (
+        <div className="flex items-center gap-2 mt-2">
+          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-zinc-700 bg-zinc-800 text-zinc-300">
+            {fareResult.adult}
+          </span>
+          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-zinc-700/50 bg-zinc-800/50 text-zinc-400">
+            {fareResult.concession}
+          </span>
+          {fareResult.isOffPeak && (
+            <span className="text-[9px] font-bold text-green-400 uppercase tracking-widest ml-1">
+              30% Off Peak
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Transfer chain */}
       <TransferChain journey={journey} />
