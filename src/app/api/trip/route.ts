@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getMockTrip } from "@/utils/mockData";
 import GtfsRealtimeBindings from "gtfs-realtime-bindings";
+import { PROTOTYPE_DISTANCE_MATRIX } from "@/utils/fareCalculator";
 
 export const dynamic = "force-dynamic";
 
@@ -62,8 +63,23 @@ export async function GET(req: NextRequest) {
     const processedJourneys = journeys.map((journey: any) => {
       // Safely extract explicit track distances for all legs
       journey.legs?.forEach((leg: any) => {
-        // Fallback safety if leg.properties.distance is missing from the payload
-        const rawDistanceMeters = leg.properties?.distance ?? 15000;
+        let rawDistanceMeters = leg.properties?.distance;
+        
+        // Smart fallback logic if track distance is missing or zero
+        if (!rawDistanceMeters) {
+          const originClean = leg.origin?.name?.replace(/,.*$/, "").trim() || "Unknown";
+          const destClean = leg.destination?.name?.replace(/,.*$/, "").trim() || "Unknown";
+          
+          const matrixDistKm = PROTOTYPE_DISTANCE_MATRIX[originClean]?.[destClean];
+          if (matrixDistKm !== undefined) {
+            // Prioritize matrix true distance if available
+            rawDistanceMeters = matrixDistKm * 1000;
+          } else {
+            // Global safety catch: Default to 25km (Band 3) to avoid NaN
+            rawDistanceMeters = 25000;
+          }
+        }
+        
         leg.distance = rawDistanceMeters;
       });
 
