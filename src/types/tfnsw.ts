@@ -118,6 +118,8 @@ export interface TripLeg {
   origin: TripLocation;
   destination: TripLocation;
   distance?: number;
+  occupancyStatus?: number;
+  liveVehicleLocation?: { latitude: number; longitude: number; bearing?: number };
   transportation?: Transportation;
   stopSequence?: StopSequence[];
   interchange?: {

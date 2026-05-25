@@ -21,6 +21,7 @@ export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const originId = searchParams.get("originId") ?? "";
   const destinationId = searchParams.get("destinationId") ?? "";
+  const timeOffset = parseInt(searchParams.get("timeOffset") ?? "0", 10);
 
   if (!originId || !destinationId) {
     return NextResponse.json({ error: "Missing originId or destinationId" }, { status: 400 });
@@ -39,25 +40,79 @@ export async function GET(req: NextRequest) {
     Pragma: "no-cache",
   };
 
+  let timeParams = "";
+  if (timeOffset !== 0) {
+    const targetDate = new Date(Date.now() + timeOffset * 60 * 1000);
+    const parts = new Intl.DateTimeFormat("en-AU", {
+      timeZone: "Australia/Sydney",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false
+    }).formatToParts(targetDate);
+    
+    const get = (type: string) => parts.find(p => p.type === type)?.value ?? "00";
+    const yyyymmdd = `${get("year")}${get("month")}${get("day")}`;
+    const hhmm = `${get("hour") === "24" ? "00" : get("hour")}${get("minute")}`;
+    timeParams = `&depArrMacro=dep&itdDate=${yyyymmdd}&itdTime=${hhmm}`;
+  }
+
   try {
-    // 1. Concurrent Pipeline Architecture
-    const [tripResponse, gtfsResponse] = await Promise.all([
-      fetch(
-        `https://api.transport.nsw.gov.au/v1/tp/trip?outputFormat=rapidJSON&version=10.2.1.42&type_origin=any&name_origin=${encodeURIComponent(originId)}&type_destination=any&name_destination=${encodeURIComponent(destinationId)}&calcNumberOfTrips=5&excludedModes=11`,
-        { method: "GET", cache: "no-store", headers, next: { revalidate: 0 } }
-      ),
-      fetch(
-        "https://api.transport.nsw.gov.au/v2/gtfs/realtime/sydneytrains",
-        { method: "GET", cache: "no-store", headers, next: { revalidate: 0 } }
-      ),
+    // 1. Fetch static trips FIRST
+    const tripResponse = await fetch(
+      `https://api.transport.nsw.gov.au/v1/tp/trip?outputFormat=rapidJSON&version=10.2.1.42&type_origin=any&name_origin=${encodeURIComponent(originId)}&type_destination=any&name_destination=${encodeURIComponent(destinationId)}&calcNumberOfTrips=10&excludedModes=11${timeParams}`,
+      { method: "GET", cache: "no-store", headers, next: { revalidate: 0 } }
+    );
+    const tripData = await tripResponse.json();
+    const journeys = tripData.journeys || [];
+
+    // 2. Dynamic Feed Resolution
+    const requiredFeeds = new Set<string>();
+    journeys.forEach((journey: any) => {
+      journey.legs?.forEach((leg: any) => {
+        const pClass = leg.transportation?.product?.class;
+        if (pClass === 1) requiredFeeds.add("sydneytrains");
+        else if (pClass === 2) requiredFeeds.add("metro");
+        else if (pClass === 4) requiredFeeds.add("lightrail");
+        else if (pClass === 5 || pClass === 6) requiredFeeds.add("buses");
+        else if (pClass === 9) requiredFeeds.add("ferries");
+        else if (pClass === 3) requiredFeeds.add("nswtrains");
+      });
+    });
+
+    if (requiredFeeds.size === 0) requiredFeeds.add("sydneytrains"); // Safe fallback
+
+    // 3. Parallel Unified Fetching with 1800ms Strict Timeout Gate
+    const fetchWithTimeout = async (url: string) => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1800);
+      try {
+        const res = await fetch(url, { method: "GET", cache: "no-store", headers, signal: controller.signal });
+        clearTimeout(timeoutId);
+        if (!res.ok) return null;
+        const buf = await res.arrayBuffer();
+        return GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(Buffer.from(buf));
+      } catch (err) {
+        clearTimeout(timeoutId);
+        return null; // Gracefully abort lagging feeds
+      }
+    };
+
+    const gtfsPromises: Promise<any>[] = [];
+    const vpPromises: Promise<any>[] = [];
+    requiredFeeds.forEach((feedName) => {
+      gtfsPromises.push(fetchWithTimeout(`https://api.transport.nsw.gov.au/v2/gtfs/realtime/${feedName}`));
+      vpPromises.push(fetchWithTimeout(`https://api.transport.nsw.gov.au/v2/gtfs/vehiclepos/${feedName}`));
+    });
+
+    const [gtfsResults, vpResults] = await Promise.all([
+      Promise.all(gtfsPromises),
+      Promise.all(vpPromises)
     ]);
 
-    const tripData = await tripResponse.json();
-    const arrayBuffer = await gtfsResponse.arrayBuffer();
-    
-    // 2. Protocol Buffer Binary Decoding
-    const feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(Buffer.from(arrayBuffer));
-    const journeys = tripData.journeys || [];
+    let allEntities: any[] = [];
+    gtfsResults.forEach((f) => { if (f?.entity) allEntities = allEntities.concat(f.entity); });
+
+    let allVpEntities: any[] = [];
+    vpResults.forEach((f) => { if (f?.entity) allVpEntities = allVpEntities.concat(f.entity); });
 
     // 3. Array Orchestration & Adaptive Matching Loop
     const processedJourneys = journeys.map((journey: any) => {
@@ -81,28 +136,57 @@ export async function GET(req: NextRequest) {
         }
         
         leg.distance = rawDistanceMeters;
-      });
 
-      const leg = journey.legs?.[0];
-      if (!leg || leg.transportation?.product?.class !== 1) return journey;
+        // Skip non-transit or walking legs
+        const pClass = leg.transportation?.product?.class;
+        if (!pClass || pClass === 100 || pClass === 99) return;
 
-      const apiTargetId = leg.transportation?.properties?.RealtimeTripId || "";
-      if (!apiTargetId) return journey;
+        const apiTargetId = leg.transportation?.properties?.RealtimeTripId || "";
+        const routeName = leg.transportation?.name || leg.transportation?.number || "";
 
-      // Scan decoded GTFS-rt array using the adaptive wildcard net
-      const matchedEntity = feed.entity.find((entity) => {
-        if (!entity.tripUpdate) return false;
-        const gtfsTripId = entity.tripUpdate.trip.tripId || "";
+        // Scan unified GTFS-rt array using the adaptive wildcard net
+        const matchedEntity = allEntities.find((entity) => {
+          if (!entity.tripUpdate) return false;
+          const gtfsTripId = entity.tripUpdate.trip.tripId || "";
 
-        // Strategy: Verify the service head (first 9 chars) and the unique run suffix (last 8 chars)
-        // This safely cuts straight through the intermediate day-modifier variations.
-        const prefixMatch = gtfsTripId.substring(0, 9) === apiTargetId.substring(0, 9);
-        const suffixMatch = gtfsTripId.slice(-8) === apiTargetId.slice(-8);
+          if (apiTargetId) {
+            const baseGtfsId = gtfsTripId.split(".")[0].split("-")[0].split("_")[0];
+            const baseApiId = apiTargetId.split(".")[0].split("-")[0].split("_")[0];
+            if (baseGtfsId === baseApiId && baseApiId.length > 0) return true;
+          }
 
-        return prefixMatch && suffixMatch;
-      });
+          // STAGE 6: Loosen Bus Matching Identifiers (Fuzzy Match)
+          if ((pClass === 5 || pClass === 6) && routeName) {
+            const gtfsRouteId = entity.tripUpdate.trip.routeId || "";
+            if (gtfsRouteId.includes(routeName) || routeName.includes(gtfsRouteId)) {
+              const tripStartTime = entity.tripUpdate.trip.startTime;
+              if (tripStartTime && leg.origin.departureTimePlanned) {
+                const depDate = new Date(leg.origin.departureTimePlanned);
+                const depHour = depDate.getHours();
+                const depMin = depDate.getMinutes();
+                const [tHour, tMin] = tripStartTime.split(":").map(Number);
+                
+                const diffMins = Math.abs((depHour * 60 + depMin) - (tHour * 60 + tMin));
+                if (diffMins <= 30) return true;
+              }
+            }
+          }
+          return false;
+        });
 
       if (matchedEntity?.tripUpdate) {
+        const gtfsTripId = matchedEntity.tripUpdate.trip.tripId;
+        
+        // Find vehicle entity that matches the same trip to extract occupancy
+        const vehicleEntity = allEntities.find((e) => 
+          e.vehicle?.trip?.tripId === gtfsTripId
+        );
+        
+        const occupancyStatus = vehicleEntity?.vehicle?.occupancyStatus ?? matchedEntity.vehicle?.occupancyStatus;
+        if (occupancyStatus !== undefined && occupancyStatus !== null) {
+          leg.occupancyStatus = occupancyStatus;
+        }
+
         // Find the active platform sensor coordinate matching your station ID
         const stopUpdate = matchedEntity.tripUpdate.stopTimeUpdate?.find(
           (update: any) => update.stopId === leg.origin.id || update.stopId?.includes(originId)
@@ -123,10 +207,67 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      return journey;
+      // STAGE 5 & 6: Match VehiclePositions for Live Map Tracking
+      const vpEntity = allVpEntities.find((entity) => {
+        if (!entity.vehicle || !entity.vehicle.trip) return false;
+        const vpTripId = entity.vehicle.trip.tripId || "";
+        
+        if (apiTargetId) {
+          const baseVpId = vpTripId.split(".")[0].split("-")[0].split("_")[0];
+          const baseApiId = apiTargetId.split(".")[0].split("-")[0].split("_")[0];
+          if (baseVpId === baseApiId && baseApiId.length > 0) return true;
+        }
+
+        // Fuzzy Bus Vehicle Match
+        if ((pClass === 5 || pClass === 6) && routeName) {
+          const gtfsRouteId = entity.vehicle.trip.routeId || "";
+          if (gtfsRouteId.includes(routeName) || routeName.includes(gtfsRouteId)) {
+            const tripStartTime = entity.vehicle.trip.startTime;
+            if (tripStartTime && leg.origin.departureTimePlanned) {
+              const depDate = new Date(leg.origin.departureTimePlanned);
+              const depHour = depDate.getHours();
+              const depMin = depDate.getMinutes();
+              const [tHour, tMin] = tripStartTime.split(":").map(Number);
+              const diffMins = Math.abs((depHour * 60 + depMin) - (tHour * 60 + tMin));
+              if (diffMins <= 30) return true;
+            }
+          }
+        }
+        return false;
+      });
+
+      if (vpEntity?.vehicle?.position) {
+        leg.liveVehicleLocation = {
+          latitude: vpEntity.vehicle.position.latitude,
+          longitude: vpEntity.vehicle.position.longitude,
+          bearing: vpEntity.vehicle.position.bearing,
+        };
+      }
     });
 
-    return NextResponse.json({ journeys: processedJourneys });
+    return journey;
+  });
+
+    // 4. Stale Departure Filtering (only if we are looking at 'now', otherwise allow past departures)
+    const nowMs = Date.now();
+    const upcomingJourneys = processedJourneys.filter((journey: any) => {
+      if (timeOffset < 0) return true; // Don't filter out stale trips if looking back in time
+
+      const firstLeg = journey.legs?.[0];
+      if (!firstLeg) return false;
+      
+      const depTimeIso = firstLeg.origin?.departureTimeEstimated || firstLeg.origin?.departureTimePlanned;
+      if (!depTimeIso) return true; // Keep if no time is provided
+      
+      const depTimeMs = new Date(depTimeIso).getTime();
+      const deltaMs = depTimeMs - nowMs;
+      
+      // Drop if departed more than 30 seconds ago
+      return deltaMs >= -30000;
+    });
+
+    // Slice to exactly 6 upcoming connections
+    return NextResponse.json({ journeys: upcomingJourneys.slice(0, 6) });
   } catch (error) {
     console.error("[trip] API error:", error);
     return NextResponse.json({ error: "Upstream API timeout or pipeline failure" }, { status: 500 });

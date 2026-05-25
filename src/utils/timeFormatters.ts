@@ -11,7 +11,23 @@ export function formatTimeRemaining(estimatedTimeIso: string | undefined): strin
   const now = new Date().getTime();
   const diffMs = targetTime - now;
 
-  // If the train has departed or leaves in under 60 seconds
+  // If the train departed more than 60 seconds ago
+  if (diffMs < -60000) {
+    const minsAgo = Math.floor(Math.abs(diffMs) / 60000);
+    if (minsAgo < 60) {
+      return `Left ${minsAgo} min ago`;
+    }
+    const hoursAgo = Math.floor(minsAgo / 60);
+    const remainingMinsAgo = minsAgo % 60;
+    const hourString = hoursAgo === 1 ? "1 hour" : `${hoursAgo} hours`;
+    
+    if (remainingMinsAgo === 0) {
+      return `Left ${hourString} ago`;
+    }
+    return `Left ${hourString} ${remainingMinsAgo} min ago`;
+  }
+
+  // If the train leaves in under 60 seconds (or just departed within the last 60 seconds)
   if (diffMs <= 60000) {
     return "Departs now";
   }

@@ -20,10 +20,11 @@ export default function HomePage() {
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [countdown, setCountdown] = useState(POLL_INTERVAL);
   const [isOnline, setIsOnline] = useState(true);
+  const [timeOffset, setTimeOffset] = useState<number>(0);
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const activeQueryRef = useRef<{ originId: string; destinationId: string } | null>(null);
+  const activeQueryRef = useRef<{ originId: string; destinationId: string; offset: number } | null>(null);
 
   // ── Online / Offline detection ──────────────────────────────────────────
   useEffect(() => {
@@ -42,13 +43,14 @@ export default function HomePage() {
     async (
       originId: string,
       destinationId: string,
+      offset: number,
       showLoader = true,
       forceRefresh = false,
     ) => {
       if (showLoader) setIsLoading(true);
       setError(null);
       try {
-        const url = `/api/trip?originId=${encodeURIComponent(originId)}&destinationId=${encodeURIComponent(destinationId)}`;
+        const url = `/api/trip?originId=${encodeURIComponent(originId)}&destinationId=${encodeURIComponent(destinationId)}&timeOffset=${offset}`;
         const res = await fetch(url, {
           // forceRefresh bypasses every layer of the Next.js data cache —
           // the browser cache, the fetch cache, and any CDN edge cache —
@@ -73,15 +75,16 @@ export default function HomePage() {
 
   // ── Start polling cycle ──────────────────────────────────────────────────
   const startPolling = useCallback(
-    (originId: string, destinationId: string) => {
+    (originId: string, destinationId: string, offset = 0) => {
       // Clear existing intervals
       if (pollRef.current) clearInterval(pollRef.current);
       if (countdownRef.current) clearInterval(countdownRef.current);
 
-      activeQueryRef.current = { originId, destinationId };
+      activeQueryRef.current = { originId, destinationId, offset };
+      setTimeOffset(offset);
 
       // Immediate first fetch
-      fetchTrips(originId, destinationId, true);
+      fetchTrips(originId, destinationId, offset, true);
 
       // Reset & start countdown
       setCountdown(POLL_INTERVAL);
@@ -95,7 +98,7 @@ export default function HomePage() {
       // 15-second poll
       pollRef.current = setInterval(() => {
         const q = activeQueryRef.current;
-        if (q) fetchTrips(q.originId, q.destinationId, false, false);
+        if (q) fetchTrips(q.originId, q.destinationId, q.offset, false, false);
         setCountdown(POLL_INTERVAL);
       }, POLL_INTERVAL * 1000);
     },
@@ -116,7 +119,7 @@ export default function HomePage() {
     setCountdown(POLL_INTERVAL);
 
     // Force an uncached fetch immediately
-    fetchTrips(q.originId, q.destinationId, true, true);
+    fetchTrips(q.originId, q.destinationId, q.offset, true, true);
 
     // Restart the regular polling cycle
     countdownRef.current = setInterval(() => {
@@ -124,7 +127,7 @@ export default function HomePage() {
     }, 1000);
     pollRef.current = setInterval(() => {
       const active = activeQueryRef.current;
-      if (active) fetchTrips(active.originId, active.destinationId, false, false);
+      if (active) fetchTrips(active.originId, active.destinationId, active.offset, false, false);
       setCountdown(POLL_INTERVAL);
     }, POLL_INTERVAL * 1000);
   }, [fetchTrips, isLoading]);
@@ -143,17 +146,27 @@ export default function HomePage() {
   // ── Handlers ─────────────────────────────────────────────────────────────
   const handleSearch = useCallback(() => {
     if (!origin || !destination) return;
-    startPolling(origin.id, destination.id);
+    startPolling(origin.id, destination.id, 0);
   }, [origin, destination, startPolling]);
 
   const handleSavedRouteSelect = useCallback(
     (savedOrigin: StopOption, savedDest: StopOption) => {
       setOrigin(savedOrigin);
       setDestination(savedDest);
-      startPolling(savedOrigin.id, savedDest.id);
+      startPolling(savedOrigin.id, savedDest.id, 0);
     },
     [startPolling]
   );
+
+  const handleLoadEarlier = useCallback(() => {
+    if (!origin || !destination) return;
+    startPolling(origin.id, destination.id, timeOffset - 60);
+  }, [origin, destination, timeOffset, startPolling]);
+
+  const handleLoadLater = useCallback(() => {
+    if (!origin || !destination) return;
+    startPolling(origin.id, destination.id, timeOffset + 60);
+  }, [origin, destination, timeOffset, startPolling]);
 
   const handleOriginChange = (stop: StopOption | null) => {
     setOrigin(stop);
@@ -298,6 +311,8 @@ export default function HomePage() {
               isMockMode={isMockMode}
               lastUpdated={lastUpdated}
               countdown={countdown}
+              onLoadEarlier={handleLoadEarlier}
+              onLoadLater={handleLoadLater}
             />
           </section>
         </div>

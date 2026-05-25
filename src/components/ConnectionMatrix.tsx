@@ -7,13 +7,8 @@ import { DelayPill } from "@/components/DelayPill";
 import {
   getJourneyDepartureTime,
   getJourneyArrivalTime,
-  getJourneyDuration,
-  getLegDelaySeconds,
-  getLegDelayMinutes,
-  getTransitLegs,
 } from "@/utils/transit";
-import { formatTimeRemaining } from "@/utils/timeFormatters";
-import { calculateOpalFare, TransportMode, PROTOTYPE_DISTANCE_MATRIX } from "@/utils/fareCalculator";
+import { CleanTripCard } from "./CleanTripCard";
 import type { Journey } from "@/types/tfnsw";
 
 interface ConnectionMatrixProps {
@@ -23,200 +18,8 @@ interface ConnectionMatrixProps {
   isMockMode: boolean;
   lastUpdated: Date | null;
   countdown: number; // seconds until next refresh
-}
-
-function TransferChain({ journey }: { journey: Journey }) {
-  const transitLegs = getTransitLegs(journey.legs);
-  if (transitLegs.length === 0) return null;
-
-  return (
-    <div className="flex items-center flex-wrap gap-1.5 mt-2.5">
-      {transitLegs.map((leg, idx) => (
-        <React.Fragment key={idx}>
-          <LegBadge transportation={leg.transportation} size="md" />
-          {idx < transitLegs.length - 1 && (
-            <>
-              <span className="text-zinc-600 text-xs font-mono">→</span>
-              <span className="text-[10px] text-zinc-500 px-1.5 py-0.5 rounded-md bg-zinc-800 border border-zinc-700">
-                {leg.destination.name?.replace(" Station", "") ?? "Transfer"}
-              </span>
-              <span className="text-zinc-600 text-xs font-mono">→</span>
-            </>
-          )}
-        </React.Fragment>
-      ))}
-    </div>
-  );
-}
-
-function JourneyCard({
-  journey,
-  index,
-}: {
-  journey: Journey;
-  index: number;
-}) {
-  const depTime = getJourneyDepartureTime(journey.legs);
-  const arrTime = getJourneyArrivalTime(journey.legs);
-  const duration = getJourneyDuration(journey.legs);
-  const transitLegs = getTransitLegs(journey.legs);
-  const hasTransfer = (journey.interchanges ?? 0) > 0 || transitLegs.length > 1;
-
-  const firstLeg = journey.legs[0];
-  const lastLeg = journey.legs[journey.legs.length - 1];
-
-  const rawDepartureIso = firstLeg?.origin.departureTimeEstimated || firstLeg?.origin.departureTimePlanned || "";
-  const relativeDepartsIn = formatTimeRemaining(rawDepartureIso);
-
-  const originNameClean = firstLeg?.origin.name?.replace(/,.*$/, "").trim() || "Unknown";
-  const destNameClean = lastLeg?.destination.name?.replace(/,.*$/, "").trim() || "Unknown";
-  
-  // Calculate total explicit track distance from the API backend (in meters)
-  let totalDistanceMeters = 0;
-  journey.legs.forEach(leg => {
-    totalDistanceMeters += leg.distance || 0;
-  });
-  const distanceKm = totalDistanceMeters > 0 ? totalDistanceMeters / 1000 : 15.0;
-  
-  const tapOnTime = rawDepartureIso && !isNaN(new Date(rawDepartureIso).getTime()) 
-    ? new Date(rawDepartureIso) 
-    : new Date();
-
-  // Determine mode based on first leg
-  let resolvedMode: TransportMode = 'train';
-  const productClass = firstLeg?.transportation?.product?.class;
-  const lineName = firstLeg?.transportation?.name || "";
-
-  if (productClass === 2) resolvedMode = 'metro';
-  else if (productClass === 4) resolvedMode = 'lightRail';
-  else if (productClass === 5) resolvedMode = 'bus';
-  else if (productClass === 9) resolvedMode = 'ferry';
-
-  const adultFare = calculateOpalFare({
-    mode: resolvedMode,
-    distanceKm,
-    origin: originNameClean,
-    destination: destNameClean,
-    cardType: 'adult',
-    tapOnTime,
-    lineName
-  });
-
-  const concFare = calculateOpalFare({
-    mode: resolvedMode,
-    distanceKm,
-    origin: originNameClean,
-    destination: destNameClean,
-    cardType: 'concession',
-    tapOnTime,
-    lineName
-  });
-
-  return (
-    <div
-      className="group relative rounded-2xl border border-zinc-800 bg-zinc-900/50
-        hover:border-zinc-600 hover:bg-zinc-900/80
-        transition-all duration-200 p-4 overflow-hidden cursor-default"
-      style={{ animationDelay: `${index * 60}ms` }}
-    >
-      {/* Left accent bar */}
-      <div
-        className="absolute left-0 top-0 bottom-0 w-0.5 bg-gradient-to-b from-blue-500 via-indigo-500 to-transparent
-          opacity-0 group-hover:opacity-100 transition-opacity duration-300"
-      />
-
-      {/* Journey number indicator */}
-      <div className="absolute top-3 right-3 text-[10px] text-zinc-700 font-mono">
-        #{index + 1}
-      </div>
-
-      {/* Time row */}
-      <div className="flex items-center justify-between w-full">
-        <div className="text-2xl font-bold text-zinc-100 tabular-nums tracking-tight">
-          {depTime}
-        </div>
-        
-        {/* Centered Divider with Departs In */}
-        <div className="flex flex-col items-center justify-center flex-1 px-6 mt-1">
-          {relativeDepartsIn && (
-            <span suppressHydrationWarning className="text-[10px] font-bold text-blue-400 tracking-wider mb-1.5 uppercase">
-              {relativeDepartsIn}
-            </span>
-          )}
-          <div className="flex items-center gap-2 text-zinc-600 w-full opacity-60">
-            <div className="h-px flex-1 bg-zinc-700" />
-            <ArrowRight size={14} className="flex-shrink-0" />
-            <div className="h-px flex-1 bg-zinc-700" />
-          </div>
-        </div>
-
-        <div className="text-2xl font-bold text-zinc-100 tabular-nums tracking-tight">
-          {arrTime}
-        </div>
-
-        <div className="ml-6 flex flex-col items-end gap-1 text-zinc-400">
-          <div className="flex items-center gap-1.5 bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5">
-            <Clock size={12} className="text-zinc-500" />
-            <span className="text-xs font-semibold tabular-nums">{duration} min</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Opal Fare Row */}
-      {adultFare && (
-        <div className="flex items-center gap-2 mt-2">
-          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-zinc-700 bg-zinc-800 text-zinc-300">
-            ${adultFare.totalFare.toFixed(2)} Adult
-          </span>
-          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-zinc-700/50 bg-zinc-800/50 text-zinc-400">
-            ${concFare.totalFare.toFixed(2)} Conc
-          </span>
-          {!adultFare.details.peakPeriod && (
-            <span className="text-[9px] font-bold text-green-400 uppercase tracking-widest ml-1">
-              30% Off Peak
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* Transfer chain */}
-      <TransferChain journey={journey} />
-
-      {/* Delay pills row */}
-      {transitLegs.length > 0 && (
-        <div className="flex flex-wrap gap-1.5 mt-2.5">
-          {transitLegs.map((leg, idx) => {
-            // Use hard timestamp delta as delay source — never masked by SCHEDULED status.
-            const delaySecs = getLegDelaySeconds(leg);
-            const delayMins = getLegDelayMinutes(leg);
-            return (
-              <div key={idx} className="flex items-center gap-1.5">
-                {transitLegs.length > 1 && (
-                  <span className="text-[10px] text-zinc-600">
-                    {leg.transportation?.number || `Leg ${idx + 1}`}:
-                  </span>
-                )}
-                <DelayPill
-                  delaySecs={delaySecs}
-                  delayMins={delayMins}
-                  isRealtimeControlled={leg.isRealtimeControlled}
-                  realtimeStatus={leg.realtimeStatus}
-                />
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Transfer note */}
-      {hasTransfer && transitLegs.length > 1 && (
-        <p className="mt-2 text-[10px] text-zinc-600">
-          {journey.interchanges ?? transitLegs.length - 1} interchange
-          {(journey.interchanges ?? transitLegs.length - 1) !== 1 ? "s" : ""} required
-        </p>
-      )}
-    </div>
-  );
+  onLoadEarlier?: () => void;
+  onLoadLater?: () => void;
 }
 
 function SkeletonCard() {
@@ -244,6 +47,8 @@ export function ConnectionMatrix({
   isMockMode,
   lastUpdated,
   countdown,
+  onLoadEarlier,
+  onLoadLater,
 }: ConnectionMatrixProps) {
   const hasJourneys = journeys && journeys.length > 0;
 
@@ -306,6 +111,16 @@ export function ConnectionMatrix({
       {/* Journey cards */}
       {hasJourneys && (
         <div className="space-y-3">
+          {onLoadEarlier && (
+            <button 
+              onClick={onLoadEarlier} 
+              disabled={isLoading}
+              className="w-full py-2.5 mb-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:border-zinc-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Load Earlier Connections (-1 Hour)
+            </button>
+          )}
+
           {journeys!.slice(0, 5).map((journey, idx) => {
             // ── Stable React key ────────────────────────────────────────────
             // Goal: same journey slot keeps the same key across 15s poll
@@ -332,9 +147,19 @@ export function ConnectionMatrix({
             const stableKey = `${depValid ? depRaw : "t-unknown"}-${arrValid ? arrRaw : "t-unknown"}-${idx}`;
 
             return (
-              <JourneyCard key={stableKey} journey={journey} index={idx} />
+              <CleanTripCard key={stableKey} journey={journey} index={idx} />
             );
           })}
+
+          {onLoadLater && (
+            <button 
+              onClick={onLoadLater} 
+              disabled={isLoading}
+              className="w-full py-2.5 mt-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:border-zinc-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Load Later Connections (+1 Hour)
+            </button>
+          )}
         </div>
       )}
     </div>

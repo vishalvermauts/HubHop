@@ -1,0 +1,366 @@
+{
+  "effective_date": "2025-07-01",
+  "last_updated": "2026-05-25",
+  "source": "Transport NSW Open Data Hub",
+  "dataset": "Open Data Opal Distance Tables and Opal Fare Values",
+  "cpi_adjustment": "+2.5% from July 2024",
+  "modes": {
+    "train": {
+      "distance_measurement": "track_distance",
+      "cbd_increment": 3.21,
+      "cbd_stations": [
+        "Central",
+        "Wynyard",
+        "Kings Cross",
+        "Barangaroo"
+      ],
+      "adult": {
+        "bands": [
+          {
+            "band": 1,
+            "range": "0-10km",
+            "min_km": 0,
+            "max_km": 10,
+            "peak": 4.33,
+            "off_peak": 3.03
+          },
+          {
+            "band": 2,
+            "range": "10-20km",
+            "min_km": 10,
+            "max_km": 20,
+            "peak": 5.38,
+            "off_peak": 3.76
+          },
+          {
+            "band": 3,
+            "range": "20-35km",
+            "min_km": 20,
+            "max_km": 35,
+            "peak": 6.2,
+            "off_peak": 4.34
+          },
+          {
+            "band": 4,
+            "range": "35-65km",
+            "min_km": 35,
+            "max_km": 65,
+            "peak": 8.28,
+            "off_peak": 5.79
+          },
+          {
+            "band": 5,
+            "range": "65km+",
+            "min_km": 65,
+            "max_km": 999999,
+            "peak": 10.66,
+            "off_peak": 7.46
+          }
+        ],
+        "intermodal_transfer_discount": 2.0
+      },
+      "concession": {
+        "bands": [
+          {
+            "band": 1,
+            "range": "0-10km",
+            "min_km": 0,
+            "max_km": 10,
+            "peak": 2.16,
+            "off_peak": 1.51
+          },
+          {
+            "band": 2,
+            "range": "10-20km",
+            "min_km": 10,
+            "max_km": 20,
+            "peak": 2.69,
+            "off_peak": 1.88
+          },
+          {
+            "band": 3,
+            "range": "20-35km",
+            "min_km": 20,
+            "max_km": 35,
+            "peak": 3.1,
+            "off_peak": 2.17
+          },
+          {
+            "band": 4,
+            "range": "35-65km",
+            "min_km": 35,
+            "max_km": 65,
+            "peak": 4.14,
+            "off_peak": 2.89
+          },
+          {
+            "band": 5,
+            "range": "65km+",
+            "min_km": 65,
+            "max_km": 999999,
+            "peak": 5.33,
+            "off_peak": 3.73
+          }
+        ],
+        "intermodal_transfer_discount": 1.0
+      }
+    },
+    "bus": {
+      "distance_measurement": "straight_line",
+      "adult": {
+        "bands": [
+          {
+            "band": 1,
+            "range": "0-3km",
+            "min_km": 0,
+            "max_km": 3,
+            "peak": 3.3,
+            "off_peak": 2.31
+          },
+          {
+            "band": 2,
+            "range": "3-8km",
+            "min_km": 3,
+            "max_km": 8,
+            "peak": 4.49,
+            "off_peak": 3.14
+          },
+          {
+            "band": 3,
+            "range": "8km+",
+            "min_km": 8,
+            "max_km": 999999,
+            "peak": 5.77,
+            "off_peak": 4.03
+          }
+        ],
+        "intermodal_transfer_discount": 2.0
+      },
+      "concession": {
+        "bands": [
+          {
+            "band": 1,
+            "range": "0-3km",
+            "min_km": 0,
+            "max_km": 3,
+            "peak": 1.65,
+            "off_peak": 1.15
+          },
+          {
+            "band": 2,
+            "range": "3-8km",
+            "min_km": 3,
+            "max_km": 8,
+            "peak": 2.24,
+            "off_peak": 1.56
+          },
+          {
+            "band": 3,
+            "range": "8km+",
+            "min_km": 8,
+            "max_km": 999999,
+            "peak": 2.88,
+            "off_peak": 2.01
+          }
+        ],
+        "intermodal_transfer_discount": 1.0
+      }
+    },
+    "light_rail": {
+      "distance_measurement": "straight_line",
+      "adult": {
+        "bands": [
+          {
+            "band": 1,
+            "range": "0-3km",
+            "min_km": 0,
+            "max_km": 3,
+            "peak": 3.3,
+            "off_peak": 2.31
+          },
+          {
+            "band": 2,
+            "range": "3-8km",
+            "min_km": 3,
+            "max_km": 8,
+            "peak": 4.49,
+            "off_peak": 3.14
+          },
+          {
+            "band": 3,
+            "range": "8km+",
+            "min_km": 8,
+            "max_km": 999999,
+            "peak": 5.77,
+            "off_peak": 4.03
+          }
+        ],
+        "intermodal_transfer_discount": 2.0
+      },
+      "concession": {
+        "bands": [
+          {
+            "band": 1,
+            "range": "0-3km",
+            "min_km": 0,
+            "max_km": 3,
+            "peak": 1.65,
+            "off_peak": 1.15
+          },
+          {
+            "band": 2,
+            "range": "3-8km",
+            "min_km": 3,
+            "max_km": 8,
+            "peak": 2.24,
+            "off_peak": 1.56
+          },
+          {
+            "band": 3,
+            "range": "8km+",
+            "min_km": 8,
+            "max_km": 999999,
+            "peak": 2.88,
+            "off_peak": 2.01
+          }
+        ],
+        "intermodal_transfer_discount": 1.0
+      }
+    },
+    "ferry": {
+      "distance_measurement": "straight_line",
+      "adult": {
+        "bands": [
+          {
+            "band": 1,
+            "range": "0-9km",
+            "min_km": 0,
+            "max_km": 9,
+            "peak": 7.14,
+            "off_peak": 4.99
+          },
+          {
+            "band": 2,
+            "range": "9km+",
+            "min_km": 9,
+            "max_km": 999999,
+            "peak": 8.91,
+            "off_peak": 6.23
+          }
+        ],
+        "intermodal_transfer_discount": 2.0
+      },
+      "concession": {
+        "bands": [
+          {
+            "band": 1,
+            "range": "0-9km",
+            "min_km": 0,
+            "max_km": 9,
+            "peak": 3.57,
+            "off_peak": 2.49
+          },
+          {
+            "band": 2,
+            "range": "9km+",
+            "min_km": 9,
+            "max_km": 999999,
+            "peak": 4.45,
+            "off_peak": 3.11
+          }
+        ],
+        "intermodal_transfer_discount": 1.0
+      }
+    }
+  },
+  "peak_periods": {
+    "weekday": {
+      "monday_to_thursday": {
+        "am_peak": {
+          "start": "06:30",
+          "end": "09:59"
+        },
+        "pm_peak": {
+          "start": "15:00",
+          "end": "18:59"
+        },
+        "off_peak": "all other times"
+      },
+      "friday": "all day off-peak"
+    },
+    "weekend": "all day off-peak",
+    "public_holidays": "all day off-peak",
+    "nsw_trainlink_intercity": {
+      "am_peak_start": "06:00",
+      "note": "AM peak starts 30 minutes earlier"
+    }
+  },
+  "daily_caps": {
+    "adult": {
+      "monday_to_thursday": 19.3,
+      "friday_to_sunday": 9.65,
+      "public_holidays": 9.65
+    },
+    "concession": 9.65,
+    "gold_senior_pensioner": 2.5
+  },
+  "weekly_caps": {
+    "adult": 50.0,
+    "concession": 25.0,
+    "note": "Weekly cap excludes Station Access Fees"
+  },
+  "station_access_fees": {
+    "domestic_airport": {
+      "adult": 17.92,
+      "concession": 16.03
+    },
+    "international_airport": {
+      "adult": 17.92,
+      "concession": 16.03
+    },
+    "weekly_saf_cap": {
+      "adult": 36.36,
+      "concession": 32.58,
+      "note": "Does not apply to contactless payments"
+    }
+  },
+  "transfer_rules": {
+    "intermodal": {
+      "time_window_minutes": 60,
+      "adult_discount": 2.0,
+      "concession_discount": 1.0,
+      "exception_manly_ferry": {
+        "service": "F1 Manly Ferry",
+        "time_window_minutes": 130
+      }
+    },
+    "intramodal": {
+      "rule": "Opal Trip Advantage",
+      "description": "Longest distance rule - pay highest band once, subsequent trips charged only the difference",
+      "time_window_minutes": 60
+    }
+  },
+  "payment_types": {
+    "opal_card": {
+      "features": [
+        "All discounts",
+        "Park & Ride",
+        "Weekly SAF cap"
+      ]
+    },
+    "contactless": {
+      "features": [
+        "Adult pricing only",
+        "All Opal benefits except Park & Ride and weekly SAF cap"
+      ]
+    },
+    "single_trip_ticket": {
+      "features": [
+        "Adult or Child/Youth only",
+        "No off-peak discount",
+        "No transfers"
+      ],
+      "note": "Different pricing - not implemented in this calculator"
+    }
+  }
+}

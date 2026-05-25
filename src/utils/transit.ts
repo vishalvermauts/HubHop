@@ -26,10 +26,10 @@ export function formatSydneyTime(date: Date | null): string {
   if (!date) return "--:--";
   return new Intl.DateTimeFormat("en-AU", {
     timeZone: SYDNEY_TZ,
-    hour: "2-digit",
+    hour: "numeric",
     minute: "2-digit",
-    hour12: false,
-  }).format(date);
+    hour12: true,
+  }).format(date).toLowerCase();
 }
 
 /**
@@ -218,6 +218,41 @@ export interface LineBadgeStyle {
   bg: string;      // Tailwind bg class
   text: string;    // Tailwind text class
   border: string;  // Tailwind border class
+}
+
+/**
+ * Return an exact HEX color for a given TfNSW line to be used in live map markers.
+ */
+export function getLineHexColor(transport: Transportation | undefined): string {
+  if (!transport) return "#71717a"; // zinc-500
+
+  const productClass = transport.product?.class;
+  const name = (transport.disassembledName || transport.name || transport.number || "").toUpperCase();
+
+  // ── Ferry ──
+  if (productClass === 9 || name.includes("FERRY") || name.startsWith("F")) return "#047857"; // emerald-700
+  // ── Light Rail ──
+  if (productClass === 4 || name.includes("LIGHT RAIL") || name.startsWith("L")) return "#b91c1c"; // red-700
+  // ── Bus ──
+  if (productClass === 5 || productClass === 6 || name.includes("BUS")) return "#1e40af"; // blue-800
+  // ── Metro ──
+  if (productClass === 2 || name.startsWith("M")) return "#7e22ce"; // purple-700
+
+  // ── Sydney Trains ──
+  if (productClass === 1) {
+    if (name.includes("T1")) return "#eab308"; // yellow-500
+    if (name.includes("T2")) return "#0ea5e9"; // sky-500
+    if (name.includes("T3")) return "#d97706"; // amber-600
+    if (name.includes("T4")) return "#0284c7"; // sky-600
+    if (name.includes("T5")) return "#7c3aed"; // violet-600
+    if (name.includes("T6")) return "#dc2626"; // red-600
+    if (name.includes("T7")) return "#0d9488"; // teal-600
+    if (name.includes("T8")) return "#db2777"; // pink-600
+    if (name.includes("T9")) return "#1d4ed8"; // blue-700
+    return "#52525b"; // zinc-600
+  }
+
+  return "#52525b"; // zinc-600
 }
 
 /**
