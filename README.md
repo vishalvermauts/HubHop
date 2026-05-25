@@ -1,5 +1,6 @@
 # HubHop 🚆
 **Real-Time Sydney Transit Planner & Telemetry Dashboard**
+🌐 Live Demo: [https://hubhop.vercel.app](https://hubhop.vercel.app/)
 
 HubHop is a high-performance, real-time transit routing application built for the Transport for NSW (TfNSW) network. It moves beyond standard scheduled routing by tapping directly into the absolute source of truth: the raw, binary **GTFS-Realtime Protocol Buffer stream**. 
 
