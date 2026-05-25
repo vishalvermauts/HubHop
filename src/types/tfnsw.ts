@@ -117,6 +117,7 @@ export interface TripLeg {
   realtimeStatus?: string[];  // e.g. ["SCHEDULED"] or ["REALTIME"]
   origin: TripLocation;
   destination: TripLocation;
+  distance?: number;
   transportation?: Transportation;
   stopSequence?: StopSequence[];
   interchange?: {

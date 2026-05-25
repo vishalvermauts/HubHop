@@ -71,8 +71,12 @@ function JourneyCard({
   const originNameClean = firstLeg?.origin.name?.replace(/,.*$/, "").trim() || "Unknown";
   const destNameClean = lastLeg?.destination.name?.replace(/,.*$/, "").trim() || "Unknown";
   
-  // Use prototype matrix for demo distances, fallback to 15km
-  const distanceKm = PROTOTYPE_DISTANCE_MATRIX[originNameClean]?.[destNameClean] || 15.0;
+  // Calculate total explicit track distance from the API backend (in meters)
+  let totalDistanceMeters = 0;
+  journey.legs.forEach(leg => {
+    totalDistanceMeters += leg.distance || 0;
+  });
+  const distanceKm = totalDistanceMeters > 0 ? totalDistanceMeters / 1000 : 15.0;
   
   const tapOnTime = rawDepartureIso && !isNaN(new Date(rawDepartureIso).getTime()) 
     ? new Date(rawDepartureIso) 
@@ -81,6 +85,8 @@ function JourneyCard({
   // Determine mode based on first leg
   let resolvedMode: TransportMode = 'train';
   const productClass = firstLeg?.transportation?.product?.class;
+  const lineName = firstLeg?.transportation?.name || "";
+
   if (productClass === 2) resolvedMode = 'metro';
   else if (productClass === 4) resolvedMode = 'lightRail';
   else if (productClass === 5) resolvedMode = 'bus';
@@ -92,7 +98,8 @@ function JourneyCard({
     origin: originNameClean,
     destination: destNameClean,
     cardType: 'adult',
-    tapOnTime
+    tapOnTime,
+    lineName
   });
 
   const concFare = calculateOpalFare({
@@ -101,7 +108,8 @@ function JourneyCard({
     origin: originNameClean,
     destination: destNameClean,
     cardType: 'concession',
-    tapOnTime
+    tapOnTime,
+    lineName
   });
 
   return (

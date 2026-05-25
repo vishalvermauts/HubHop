@@ -159,43 +159,37 @@ export function getDistanceBand(mode: TransportMode, distanceKm: number): number
 }
 
 /**
- * Check if journey occurs during peak period
- * Peak weekdays: 6:30-9:59am, 3:00-6:59pm
- * Off-peak: All other times, plus all day Fri/Sat/Sun/Public Holidays
+ * Determines if a given date falls within the Sydney Trains peak window.
+ * Peak: Mon-Thu 06:30-10:00 and 15:00-19:00 (06:00-10:00 for Intercity)
  */
-export function isPeakPeriod(dateTime: Date, isPublicHoliday: boolean = false): boolean {
-  const dayOfWeek = dateTime.getDay(); // 0=Sun, 1=Mon, ..., 6=Sat
-  const hours = dateTime.getHours();
-  const minutes = dateTime.getMinutes();
-  const timeInMinutes = hours * 60 + minutes;
+function checkIsOffPeak(date: Date, lineName: string = ""): boolean {
+  if (isNaN(date.getTime())) return true;
   
-  // All day off-peak on weekends and public holidays
-  if (dayOfWeek === 0 || dayOfWeek === 6 || isPublicHoliday) {
-    return false;
-  }
+  const day = date.getDay(); // 0 = Sunday, 1 = Monday, 5 = Friday
+  if (day === 0 || day === 5 || day === 6) return true; // Weekends and Fridays are always Off-Peak in Sydney
   
-  // Friday is all day off-peak
-  if (dayOfWeek === 5) {
-    return false;
-  }
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const timeNum = hours + minutes / 60;
   
-  // Monday-Thursday peak periods
-  const amPeakStart = 6 * 60 + 30;  // 6:30am
-  const amPeakEnd = 9 * 60 + 59;    // 9:59am
-  const pmPeakStart = 15 * 60;      // 3:00pm
-  const pmPeakEnd = 18 * 60 + 59;   // 6:59pm
+  const upperLineName = lineName.toUpperCase();
+  const isIntercity = ["BMT", "CCN", "SCO", "HUN"].some(line => upperLineName.includes(line));
+  const morningPeakStart = isIntercity ? 6.0 : 6.5;
+
+  const isMorningPeak = timeNum >= morningPeakStart && timeNum < 10.0;
+  const isAfternoonPeak = timeNum >= 15.0 && timeNum < 19.0;
   
-  return (timeInMinutes >= amPeakStart && timeInMinutes <= amPeakEnd) ||
-         (timeInMinutes >= pmPeakStart && timeInMinutes <= pmPeakEnd);
+  return !(isMorningPeak || isAfternoonPeak);
 }
 
-export interface OpalFareParams {
+export interface FareRequest {
   mode: TransportMode;
   distanceKm: number;
   origin: string;
   destination: string;
-  cardType?: CardType;
   tapOnTime: Date;
+  cardType?: CardType;
+  lineName?: string;
   isPublicHoliday?: boolean;
   isAirportJourney?: boolean;
   transfer?: {
@@ -232,7 +226,7 @@ export interface OpalFareResult {
 /**
  * Calculate Opal fare for a single journey
  */
-export function calculateOpalFare(params: OpalFareParams): OpalFareResult {
+export function calculateOpalFare(params: FareRequest): OpalFareResult {
   const {
     mode,
     distanceKm,
@@ -240,6 +234,7 @@ export function calculateOpalFare(params: OpalFareParams): OpalFareResult {
     destination,
     cardType = 'adult',
     tapOnTime,
+    lineName = '',
     isPublicHoliday = false,
     isAirportJourney = false,
     transfer = null,
@@ -252,7 +247,8 @@ export function calculateOpalFare(params: OpalFareParams): OpalFareResult {
   let cbdIncrementApplied = false;
   
   if (mode === 'train' || mode === 'metro') {
-    if (CBD_STATIONS.includes(origin) || CBD_STATIONS.includes(destination)) {
+    const isCBD = CBD_STATIONS.some(stn => origin.includes(stn) || destination.includes(stn));
+    if (isCBD) {
       adjustedDistance += 3.21;
       cbdIncrementApplied = true;
     }
@@ -261,8 +257,9 @@ export function calculateOpalFare(params: OpalFareParams): OpalFareResult {
   // Step 2: Determine distance band
   const band = getDistanceBand(mode, adjustedDistance);
   
-  // Step 3: Determine if peak period
-  const peakPeriod = isPeakPeriod(tapOnTime, isPublicHoliday);
+  // Step 3: Determine if Off-Peak
+  const isOffPeak = checkIsOffPeak(tapOnTime, lineName);
+  const peakPeriod = !isOffPeak;
   
   // Step 4: Lookup base fare
   const modeKey = mode === 'metro' ? 'train' : mode;
@@ -339,3 +336,48 @@ export function calculateOpalFare(params: OpalFareParams): OpalFareResult {
     }
   };
 }
+
+export const PROTOTYPE_DISTANCE_MATRIX: Record<string, Record<string, number>> = {
+  "Central Station": {
+    "Redfern Station": 1.3,
+    "Strathfield Station": 11.8,
+    "Lidcombe Station": 16.6,
+    "Auburn Station": 18.6,
+    "Sefton Station": 22.6,
+  },
+  "Redfern Station": {
+    "Central Station": 1.3,
+    "Strathfield Station": 10.5,
+    "Lidcombe Station": 15.3,
+    "Auburn Station": 17.3,
+    "Sefton Station": 21.3,
+  },
+  "Strathfield Station": {
+    "Central Station": 11.8,
+    "Redfern Station": 10.5,
+    "Lidcombe Station": 4.8,
+    "Auburn Station": 6.8,
+    "Sefton Station": 11.2,
+  },
+  "Lidcombe Station": {
+    "Central Station": 16.6,
+    "Redfern Station": 15.3,
+    "Strathfield Station": 4.8,
+    "Auburn Station": 2.0,
+    "Sefton Station": 6.0,
+  },
+  "Auburn Station": {
+    "Central Station": 18.6,
+    "Redfern Station": 17.3,
+    "Strathfield Station": 6.8,
+    "Lidcombe Station": 2.0,
+    "Sefton Station": 8.0,
+  },
+  "Sefton Station": {
+    "Central Station": 22.6,
+    "Redfern Station": 21.3,
+    "Strathfield Station": 11.2,
+    "Lidcombe Station": 6.0,
+    "Auburn Station": 8.0,
+  }
+};

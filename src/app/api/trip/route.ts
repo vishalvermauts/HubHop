@@ -60,6 +60,13 @@ export async function GET(req: NextRequest) {
 
     // 3. Array Orchestration & Adaptive Matching Loop
     const processedJourneys = journeys.map((journey: any) => {
+      // Safely extract explicit track distances for all legs
+      journey.legs?.forEach((leg: any) => {
+        // Fallback safety if leg.properties.distance is missing from the payload
+        const rawDistanceMeters = leg.properties?.distance ?? 15000;
+        leg.distance = rawDistanceMeters;
+      });
+
       const leg = journey.legs?.[0];
       if (!leg || leg.transportation?.product?.class !== 1) return journey;
 
