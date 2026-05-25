@@ -13,7 +13,7 @@ import {
   getTransitLegs,
 } from "@/utils/transit";
 import { formatTimeRemaining } from "@/utils/timeFormatters";
-import { calculateOpalFare } from "@/utils/opalCalculator";
+import { calculateOpalFare, TransportMode, PROTOTYPE_DISTANCE_MATRIX } from "@/utils/fareCalculator";
 import type { Journey } from "@/types/tfnsw";
 
 interface ConnectionMatrixProps {
@@ -68,11 +68,41 @@ function JourneyCard({
   const rawDepartureIso = firstLeg?.origin.departureTimeEstimated || firstLeg?.origin.departureTimePlanned || "";
   const relativeDepartsIn = formatTimeRemaining(rawDepartureIso);
 
-  const fareResult = calculateOpalFare(
-    firstLeg?.origin.name,
-    lastLeg?.destination.name,
-    rawDepartureIso
-  );
+  const originNameClean = firstLeg?.origin.name?.replace(/,.*$/, "").trim() || "Unknown";
+  const destNameClean = lastLeg?.destination.name?.replace(/,.*$/, "").trim() || "Unknown";
+  
+  // Use prototype matrix for demo distances, fallback to 15km
+  const distanceKm = PROTOTYPE_DISTANCE_MATRIX[originNameClean]?.[destNameClean] || 15.0;
+  
+  const tapOnTime = rawDepartureIso && !isNaN(new Date(rawDepartureIso).getTime()) 
+    ? new Date(rawDepartureIso) 
+    : new Date();
+
+  // Determine mode based on first leg
+  let resolvedMode: TransportMode = 'train';
+  const productClass = firstLeg?.transportation?.product?.class;
+  if (productClass === 2) resolvedMode = 'metro';
+  else if (productClass === 4) resolvedMode = 'lightRail';
+  else if (productClass === 5) resolvedMode = 'bus';
+  else if (productClass === 9) resolvedMode = 'ferry';
+
+  const adultFare = calculateOpalFare({
+    mode: resolvedMode,
+    distanceKm,
+    origin: originNameClean,
+    destination: destNameClean,
+    cardType: 'adult',
+    tapOnTime
+  });
+
+  const concFare = calculateOpalFare({
+    mode: resolvedMode,
+    distanceKm,
+    origin: originNameClean,
+    destination: destNameClean,
+    cardType: 'concession',
+    tapOnTime
+  });
 
   return (
     <div
@@ -125,15 +155,15 @@ function JourneyCard({
       </div>
 
       {/* Opal Fare Row */}
-      {fareResult && (
+      {adultFare && (
         <div className="flex items-center gap-2 mt-2">
           <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-zinc-700 bg-zinc-800 text-zinc-300">
-            {fareResult.adult}
+            ${adultFare.totalFare.toFixed(2)} Adult
           </span>
           <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-zinc-700/50 bg-zinc-800/50 text-zinc-400">
-            {fareResult.concession}
+            ${concFare.totalFare.toFixed(2)} Conc
           </span>
-          {fareResult.isOffPeak && (
+          {!adultFare.details.peakPeriod && (
             <span className="text-[9px] font-bold text-green-400 uppercase tracking-widest ml-1">
               30% Off Peak
             </span>
