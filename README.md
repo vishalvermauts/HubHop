@@ -8,6 +8,16 @@ This allows HubHop to track trains and transit services across Sydney with sub-m
 
 ---
 
+## 📸 Live Demo Preview
+
+![Initial Landing Page](./public/screenshots/screenshot1.png)
+
+![Route Search Results](./public/screenshots/screenshot2.png)
+
+![Interactive Deep-Dive](./public/screenshots/screenshot3.png)
+
+---
+
 ## ⚡ Core Features
 
 - **True Real-Time Telemetry:** Bypasses heavily cached JSON wrappers to decode the live TfNSW GTFS-Realtime binary stream directly on the edge.
