@@ -405,13 +405,19 @@ const cleanTime = (value: unknown): string | undefined => (typeof value === "str
 
 export function boardingPlatform(location: TfnswLocation | undefined): string | undefined {
   if (!location) return undefined;
+  const extractLabel = (raw: string): string | undefined => {
+    const matched = raw.match(/\b(?:platform|stand|wharf)\s+([^,]+)(?:,|$)/i)?.[1]?.trim();
+    if (matched) return matched;
+    return raw.replace(/^(?:platform|stand|wharf)\s+/i, "").trim();
+  };
+
   const explicit =
     sanitizeRiderText(location.properties?.platformName) ??
     sanitizeRiderText(location.properties?.plannedPlatformName);
   if (explicit) {
-    const stripped = explicit.replace(/^(?:platform|stand|wharf)\s+/i, "").trim();
-    if (stripped && !RAW_PLATFORM_CODE_RE.test(stripped) && !isRawInternalText(stripped)) {
-      return stripped;
+    const candidate = extractLabel(explicit);
+    if (candidate && !RAW_PLATFORM_CODE_RE.test(candidate) && !isRawInternalText(candidate)) {
+      return candidate;
     }
   }
 
@@ -423,7 +429,8 @@ export function boardingPlatform(location: TfnswLocation | undefined): string | 
 
   const fallbackRaw = location.properties?.platform ?? location.disassembledName;
   if (typeof fallbackRaw === "string") {
-    const cleaned = sanitizeRiderText(fallbackRaw)?.replace(/^(?:platform|stand|wharf)\s+/i, "").trim();
+    const sanitized = sanitizeRiderText(fallbackRaw);
+    const cleaned = sanitized ? extractLabel(sanitized) : undefined;
     if (
       cleaned &&
       cleaned.length <= 16 &&

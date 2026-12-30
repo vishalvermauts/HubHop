@@ -279,6 +279,12 @@ describe("Mobile & Core Backend API Contracts", () => {
       ).toBe("18");
       expect(
         boardingPlatform({
+          name: "Central Station",
+          properties: { platformName: "Central Station, Elizabeth St, Stand E" },
+        }),
+      ).toBe("E");
+      expect(
+        boardingPlatform({
           name: "Circular Quay, Wharf 3, Sydney",
         }),
       ).toBe("3");
