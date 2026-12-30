@@ -466,13 +466,44 @@ export async function departuresAt(station: string, date?: string, time?: string
   return { station: stopFrom(data.locations?.[0]) ?? { id: station, name: station }, journeys };
 }
 
-export async function nearbyStops(lat: number, lon: number, radiusMeters = 1200, limit = 20): Promise<Stop[]> {
+function isStationOrHub(stop: Stop): boolean {
+  const n = stop.name.toLowerCase();
+  const isStreetBusStop = /\b(opp|near|at|before|after)\b/.test(n) || /^g\d+/i.test(stop.id);
+  if (isStreetBusStop) return false;
+  return /\b(station|wharf|interchange|light rail)\b/.test(n) || /^(2\d{5}|1010\d+)$/.test(stop.id);
+}
+
+function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6_371_000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export async function nearbyStops(lat: number, lon: number, radiusMeters = 2500, limit = 80): Promise<Stop[]> {
   const data = await tfnswJson("/v1/tp/coord", {
     outputFormat: "rapidJSON", coordOutputFormat: "EPSG:4326",
     coord: `${lon}:${lat}:EPSG:4326`, inclFilter: "1", type_1: "STOP",
     radius_1: String(radiusMeters), max: String(limit),
   });
-  return (data.locations ?? []).map(stopFrom).filter((stop: Stop | null): stop is Stop => Boolean(stop?.lat !== undefined && stop.lon !== undefined)).slice(0, limit);
+  const stops = (data.locations ?? [])
+    .map(stopFrom)
+    .filter((stop: Stop | null): stop is Stop => Boolean(stop?.lat !== undefined && stop.lon !== undefined));
+  const seen = new Set<string>();
+  const unique = stops.filter((stop: Stop) => {
+    if (seen.has(stop.id)) return false;
+    seen.add(stop.id);
+    return true;
+  });
+  const byDistance = (a: Stop, b: Stop) =>
+    haversineMeters(lat, lon, a.lat!, a.lon!) - haversineMeters(lat, lon, b.lat!, b.lon!);
+  const stations = unique.filter(isStationOrHub).sort(byDistance).slice(0, 4);
+  const buses = unique.filter((s) => !isStationOrHub(s)).sort(byDistance).slice(0, 2);
+  return stations.length > 0 ? [...stations, ...buses] : unique.sort(byDistance).slice(0, 5);
 }
 
 async function feedSnapshot(feed: FeedName, type: "vehiclepos" | "realtime") {
