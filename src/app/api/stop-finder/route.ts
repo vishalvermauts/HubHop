@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getMockStopFinder } from "@/utils/mockData";
-import type { StopFinderLocation, StopFinderResponse } from "@/types/tfnsw";
+import type { AssignedStop, StopFinderLocation, StopFinderResponse } from "@/types/tfnsw";
 
 const TFNSW_STOP_FINDER =
   "https://api.transport.nsw.gov.au/v1/tp/stop_finder";
@@ -8,6 +8,11 @@ const TFNSW_STOP_FINDER =
 const MAJOR_MODE_CLASSES = new Set([1, 2, 4, 7, 9]);
 const NON_STOP_ID_PREFIX = /^(?:streetID|poiID|suburbID):/i;
 const NON_STOP_TYPES = new Set(["street", "poi", "suburb", "locality", "address"]);
+
+type LocationWithModes = StopFinderLocation & {
+  modes?: number[];
+  assignedStops?: Array<AssignedStop & { modes?: number[]; productClasses?: number[] }>;
+};
 
 function isKeyMissing(): boolean {
   const key = process.env.TFNSW_API_KEY;
@@ -20,11 +25,25 @@ function isKeyMissing(): boolean {
   );
 }
 
-function getLocationModes(loc: StopFinderLocation): number[] {
-  const withModes = loc as StopFinderLocation & { modes?: number[] };
-  if (Array.isArray(withModes.modes)) return withModes.modes;
-  if (Array.isArray(loc.productClasses)) return loc.productClasses;
+function getLocationModes(loc: LocationWithModes): number[] {
+  if (Array.isArray(loc.modes) && loc.modes.length > 0) return loc.modes;
+  if (Array.isArray(loc.productClasses) && loc.productClasses.length > 0) return loc.productClasses;
+  const firstAssigned = loc.assignedStops?.[0];
+  if (Array.isArray(firstAssigned?.modes) && firstAssigned.modes.length > 0) return firstAssigned.modes;
+  if (Array.isArray(firstAssigned?.productClasses) && firstAssigned.productClasses.length > 0) {
+    return firstAssigned.productClasses;
+  }
   return [];
+}
+
+function normalizeLocationModes(loc: LocationWithModes): LocationWithModes {
+  const modes = getLocationModes(loc);
+  if (modes.length === 0) return loc;
+  return {
+    ...loc,
+    ...(Array.isArray(loc.modes) && loc.modes.length > 0 ? {} : { modes }),
+    ...(Array.isArray(loc.productClasses) && loc.productClasses.length > 0 ? {} : { productClasses: modes }),
+  };
 }
 
 function cleanedStationName(loc: StopFinderLocation): string {
@@ -40,7 +59,7 @@ function cleanedStationName(loc: StopFinderLocation): string {
     .trim();
 }
 
-function isMajorStation(loc: StopFinderLocation, normalizedQuery: string): boolean {
+function isMajorStation(loc: LocationWithModes, normalizedQuery: string): boolean {
   const modes = getLocationModes(loc);
   if (modes.some((m) => MAJOR_MODE_CLASSES.has(Number(m)))) return true;
   const label = (loc.disassembledName || loc.name || "").trim().toLowerCase();
@@ -51,15 +70,17 @@ function isMajorStation(loc: StopFinderLocation, normalizedQuery: string): boole
   return false;
 }
 
-function filterAndRankStops(locations: StopFinderLocation[], query: string): StopFinderLocation[] {
+function filterAndRankStops(locations: LocationWithModes[], query: string): LocationWithModes[] {
   const normalizedQuery = query.trim().toLowerCase().replace(/\s+/g, " ");
 
-  const valid = locations.filter((loc) => {
-    if (!loc?.id) return false;
-    if (NON_STOP_ID_PREFIX.test(loc.id)) return false;
-    if (loc.type && NON_STOP_TYPES.has(loc.type.toLowerCase())) return false;
-    return true;
-  });
+  const valid = locations
+    .filter((loc) => {
+      if (!loc?.id) return false;
+      if (NON_STOP_ID_PREFIX.test(loc.id)) return false;
+      if (loc.type && NON_STOP_TYPES.has(loc.type.toLowerCase())) return false;
+      return true;
+    })
+    .map(normalizeLocationModes);
 
   valid.sort((a, b) => {
     const bestA = a.isBest === true ? 1 : 0;
@@ -79,7 +100,7 @@ function filterAndRankStops(locations: StopFinderLocation[], query: string): Sto
 
   const seenIds = new Set<string>();
   const seenNames = new Set<string>();
-  const result: StopFinderLocation[] = [];
+  const result: LocationWithModes[] = [];
 
   for (const loc of valid) {
     if (seenIds.has(loc.id)) continue;
@@ -104,7 +125,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ locations: [] } satisfies StopFinderResponse);
   }
 
-  // ── Graceful Mock Fallback ─────────────────────────────────────────────────
+  // Graceful mock fallback strictly when API key is missing in local dev
   if (isKeyMissing()) {
     const mock = getMockStopFinder(query);
     return NextResponse.json(mock, {
@@ -112,10 +133,11 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  // ── Live TfNSW API ─────────────────────────────────────────────────────────
+  // Live TfNSW API
   try {
     const url = new URL(TFNSW_STOP_FINDER);
     url.searchParams.set("outputFormat", "rapidJSON");
+    url.searchParams.set("coordOutputFormat", "EPSG:4326");
     url.searchParams.set("type_sf", "stop");
     url.searchParams.set("version", "10.2.1.42");
     url.searchParams.set("name_sf", query);
@@ -129,20 +151,33 @@ export async function GET(request: NextRequest) {
     });
 
     if (!res.ok) {
-      throw new Error(`TfNSW stop_finder returned ${res.status}`);
+      return NextResponse.json(
+        {
+          error: {
+            code: "stop_finder_unavailable",
+            message: `Transport for NSW stop finder returned ${res.status}.`,
+          },
+        },
+        { status: res.status === 401 ? 502 : 503, headers: { "Cache-Control": "no-store" } },
+      );
     }
 
-    const data: StopFinderResponse = await res.json();
-    const cleaned = filterAndRankStops(data.locations ?? [], query);
+    const data = (await res.json()) as StopFinderResponse;
+    const cleaned = filterAndRankStops((data.locations ?? []) as LocationWithModes[], query);
     return NextResponse.json({
       ...data,
       locations: cleaned,
     } satisfies StopFinderResponse);
   } catch (err) {
-    console.error("[stop-finder] API error, falling back to mock:", err);
-    const mock = getMockStopFinder(query);
-    return NextResponse.json(mock, {
-      headers: { "X-TrackAhead-Mode": "mock-fallback" },
-    });
+    console.error("[stop-finder] API error:", err);
+    return NextResponse.json(
+      {
+        error: {
+          code: "stop_finder_unavailable",
+          message: "Could not load stops from Transport for NSW.",
+        },
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
   }
 }

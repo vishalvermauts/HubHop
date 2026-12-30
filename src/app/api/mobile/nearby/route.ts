@@ -4,9 +4,18 @@ export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
   const params = new URL(request.url).searchParams;
-  const lat = Number(params.get("lat"));
-  const lon = Number(params.get("lon"));
-  if (!params.has("lat") || !params.has("lon") || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+  const rawLat = params.get("lat")?.trim() ?? "";
+  const rawLon = params.get("lon")?.trim() ?? "";
+  const lat = Number(rawLat);
+  const lon = Number(rawLon);
+  if (
+    !rawLat ||
+    !rawLon ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    Math.abs(lat) > 90 ||
+    Math.abs(lon) > 180
+  ) {
     return errorResponse("invalid_coordinates", "Provide valid latitude and longitude coordinates.", 400);
   }
   if (!apiKey()) return errorResponse("missing_api_key", "Nearby stops are unavailable because the server API key is not configured.", 503);
