@@ -327,6 +327,13 @@ describe("Mobile & Core Backend API Contracts", () => {
           disassembledName: "LRA1",
         }),
       ).toBeUndefined();
+      expect(
+        boardingPlatform({
+          name: "Campbell Pde opp Curlewis St, Bondi Beach",
+          properties: { platformName: "X1", platform: "X1" },
+          disassembledName: "X1",
+        }),
+      ).toBeUndefined();
 
       const journey = normalizeTripJourney(
         {

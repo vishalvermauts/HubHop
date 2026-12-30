@@ -236,7 +236,7 @@ const OCCUPANCY_MAP: Record<number, { status: OccupancyStatus; summary: Occupanc
 };
 
 const RAW_INTERNAL_TOKEN_RE = /(?:^|\s|,)(?:unit\s+\d+[^\s,]*|tripid\b[^\s,]*|\.es\d+[^\s,]*|\b(?:loc|sdgs|dist)\b|nsw:\d+[^\s,]*|sj2-[^\s,]*)/i;
-const RAW_PLATFORM_CODE_RE = /^(?:LRA\d+|SD\d+|[A-Z]{2,}\d+[A-Z0-9/-]*)$/i;
+const RAW_PLATFORM_CODE_RE = /^(?:X\d+|LRA\d+|SD\d+|[A-Z]{2,}\d+[A-Z0-9/-]*)$/i;
 
 const HTML_NAMED_ENTITIES: Record<string, string> = {
   nbsp: " ",
