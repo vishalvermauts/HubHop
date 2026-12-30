@@ -502,7 +502,7 @@ export async function nearbyStops(lat: number, lon: number, radiusMeters = 2500,
   const byDistance = (a: Stop, b: Stop) =>
     haversineMeters(lat, lon, a.lat!, a.lon!) - haversineMeters(lat, lon, b.lat!, b.lon!);
   const stations = unique.filter(isStationOrHub).sort(byDistance).slice(0, 4);
-  const buses = unique.filter((s) => !isStationOrHub(s)).sort(byDistance).slice(0, 2);
+  const buses = unique.filter((s: Stop) => !isStationOrHub(s)).sort(byDistance).slice(0, 2);
   return stations.length > 0 ? [...stations, ...buses] : unique.sort(byDistance).slice(0, 5);
 }
 
