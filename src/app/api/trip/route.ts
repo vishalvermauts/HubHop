@@ -27,10 +27,17 @@ export async function GET(req: NextRequest) {
   const destinationId = searchParams.get("destinationId") ?? "";
   const rawOffset = searchParams.get("timeOffset");
   const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+  if (rawOffset !== null && (parsedOffset === Infinity || parsedOffset === -Infinity)) {
+    return NextResponse.json({ error: "timeOffset out of range" }, { status: 400 });
+  }
   const timeOffset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
 
   if (!originId || !destinationId) {
     return NextResponse.json({ error: "Missing originId or destinationId" }, { status: 400 });
+  }
+
+  if (Math.abs(timeOffset) > 525_600) {
+    return NextResponse.json({ error: "timeOffset out of range" }, { status: 400 });
   }
 
   if (isKeyMissing()) {
@@ -46,27 +53,37 @@ export async function GET(req: NextRequest) {
     Pragma: "no-cache",
   };
 
-  let timeParams = "";
-  if (timeOffset !== 0) {
-    const targetDate = new Date(Date.now() + timeOffset * 60 * 1000);
-    const parts = new Intl.DateTimeFormat("en-AU", {
-      timeZone: "Australia/Sydney",
-      year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", hour12: false,
-    }).formatToParts(targetDate);
-
-    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
-    const yyyymmdd = `${get("year")}${get("month")}${get("day")}`;
-    const hhmm = `${get("hour") === "24" ? "00" : get("hour")}${get("minute")}`;
-    timeParams = `&depArrMacro=dep&itdDate=${yyyymmdd}&itdTime=${hhmm}`;
-  }
-
   try {
+    let timeParams = "";
+    if (timeOffset !== 0) {
+      const targetDate = new Date(Date.now() + timeOffset * 60 * 1000);
+      if (!Number.isFinite(targetDate.getTime())) {
+        return NextResponse.json({ error: "timeOffset out of range" }, { status: 400 });
+      }
+      const parts = new Intl.DateTimeFormat("en-AU", {
+        timeZone: "Australia/Sydney",
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hour12: false,
+      }).formatToParts(targetDate);
+
+      const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+      const yyyymmdd = `${get("year")}${get("month")}${get("day")}`;
+      const hhmm = `${get("hour") === "24" ? "00" : get("hour")}${get("minute")}`;
+      timeParams = `&depArrMacro=dep&itdDate=${yyyymmdd}&itdTime=${hhmm}`;
+    }
+
     // 1. Fetch static trips FIRST
-    const tripResponse = await fetch(
-      `https://api.transport.nsw.gov.au/v1/tp/trip?outputFormat=rapidJSON&coordOutputFormat=EPSG:4326&version=10.2.1.42&type_origin=any&name_origin=${encodeURIComponent(originId)}&type_destination=any&name_destination=${encodeURIComponent(destinationId)}&calcNumberOfTrips=10&excludedModes=11${timeParams}`,
-      { method: "GET", cache: "no-store", headers, next: { revalidate: 0 } },
-    );
+    const tripController = new AbortController();
+    const tripTimeoutId = setTimeout(() => tripController.abort(), 8000);
+    let tripResponse: Response;
+    try {
+      tripResponse = await fetch(
+        `https://api.transport.nsw.gov.au/v1/tp/trip?outputFormat=rapidJSON&coordOutputFormat=EPSG:4326&version=10.2.1.42&type_origin=any&name_origin=${encodeURIComponent(originId)}&type_destination=any&name_destination=${encodeURIComponent(destinationId)}&calcNumberOfTrips=10&excludedModes=11${timeParams}`,
+        { method: "GET", cache: "no-store", headers, next: { revalidate: 0 }, signal: tripController.signal },
+      );
+    } finally {
+      clearTimeout(tripTimeoutId);
+    }
 
     if (!tripResponse.ok) {
       return NextResponse.json(

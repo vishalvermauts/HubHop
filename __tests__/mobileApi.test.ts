@@ -12,7 +12,7 @@ import { GET as nearbyGet } from "../src/app/api/mobile/nearby/route";
 import { GET as vehiclesGet } from "../src/app/api/mobile/vehicles/route";
 import { GET as alertsGet } from "../src/app/api/mobile/alerts/route";
 import { GET as stopFinderGet } from "../src/app/api/stop-finder/route";
-import { GET as tripGet } from "../src/app/api/trip/route";
+import { GET as tripGet } from "@/app/api/trip/route";
 
 describe("Mobile & Core Backend API Contracts", () => {
   const originalFetch = global.fetch;
@@ -482,6 +482,62 @@ describe("Mobile & Core Backend API Contracts", () => {
         new NextRequest("http://localhost/api/trip?originId=10101100&destinationId=10101101"),
       );
       expect(failRes.status).toBe(503);
+    });
+
+    it("trip route rejects extreme/overflow timeOffset values with 400 JSON instead of 500", async () => {
+      const fetchMock = vi.fn();
+      global.fetch = fetchMock;
+
+      const posRes = await tripGet(
+        new NextRequest("http://localhost/api/trip?originId=200060&destinationId=200070&timeOffset=999999999999"),
+      );
+      expect(posRes.status).toBe(400);
+      await expect(posRes.json()).resolves.toMatchObject({ error: expect.any(String) });
+
+      const negRes = await tripGet(
+        new NextRequest("http://localhost/api/trip?originId=200060&destinationId=200070&timeOffset=-999999999999"),
+      );
+      expect(negRes.status).toBe(400);
+      await expect(negRes.json()).resolves.toMatchObject({ error: expect.any(String) });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("ignores null/empty coord entries in stopFrom and strips internal tokens case-insensitively", () => {
+      const journey = normalizeTripJourney(
+        {
+          legs: [
+            {
+              origin: {
+                id: "10101100",
+                name: "Central Station LOC",
+                coord: [null, null],
+                departureTimePlanned: new Date(Date.now() + 60_000).toISOString(),
+              },
+              destination: {
+                id: "10101101",
+                name: "Town Hall Station dist",
+                coord: ["", ""],
+                arrivalTimePlanned: new Date(Date.now() + 300_000).toISOString(),
+              },
+              transportation: {
+                number: "T1",
+                product: { class: 1 },
+                destination: { name: "Hornsby sdgs" },
+              },
+            },
+          ],
+        },
+        "sydneytrains",
+      );
+
+      expect(journey).not.toBeNull();
+      expect(journey?.calls[0]?.stop.name).toBe("Central Station");
+      expect(journey?.calls[0]?.stop.lat).toBeUndefined();
+      expect(journey?.calls[0]?.stop.lon).toBeUndefined();
+      expect(journey?.calls[1]?.stop.name).toBe("Town Hall Station");
+      expect(journey?.calls[1]?.stop.lat).toBeUndefined();
+      expect(journey?.calls[1]?.stop.lon).toBeUndefined();
     });
   });
 });

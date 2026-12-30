@@ -309,7 +309,7 @@ export function sanitizeRiderText(value: unknown): string | undefined {
     .replace(/\.ES\d+[^\s,]*/gi, " ")
     .replace(/\bnsw:\d+[^\s,]*/gi, " ")
     .replace(/\bsj2-[^\s,]*/gi, " ")
-    .replace(/\b(?:Loc|Sdgs|DIST)\b/g, " ")
+    .replace(/\b(?:Loc|Sdgs|DIST)\b/gi, " ")
     .replace(/\s*,\s*(?=,|$)/g, "")
     .replace(/\s{2,}/g, " ")
     .replace(/^[\s,.\-]+|[\s,\-]+$/g, "")
@@ -391,11 +391,17 @@ function stopFrom(value: TfnswLocation | undefined): Stop | null {
     isHub,
   };
   if (Array.isArray(value.coord) && value.coord.length >= 2) {
-    const lat = Number(value.coord[0]);
-    const lon = Number(value.coord[1]);
-    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
-      stop.lat = lat;
-      stop.lon = lon;
+    const rawLat = value.coord[0];
+    const rawLon = value.coord[1];
+    const hasLat = typeof rawLat === "number" || (typeof rawLat === "string" && rawLat.trim() !== "");
+    const hasLon = typeof rawLon === "number" || (typeof rawLon === "string" && rawLon.trim() !== "");
+    if (hasLat && hasLon) {
+      const lat = Number(rawLat);
+      const lon = Number(rawLon);
+      if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+        stop.lat = lat;
+        stop.lon = lon;
+      }
     }
   }
   return stop;

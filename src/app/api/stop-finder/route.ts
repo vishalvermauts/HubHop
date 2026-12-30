@@ -142,13 +142,21 @@ export async function GET(request: NextRequest) {
     url.searchParams.set("version", "10.2.1.42");
     url.searchParams.set("name_sf", query);
 
-    const res = await fetch(url.toString(), {
-      headers: {
-        Authorization: `apikey ${process.env.TFNSW_API_KEY}`,
-        Accept: "application/json",
-      },
-      next: { revalidate: 0 },
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), {
+        headers: {
+          Authorization: `apikey ${process.env.TFNSW_API_KEY}`,
+          Accept: "application/json",
+        },
+        next: { revalidate: 0 },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     if (!res.ok) {
       return NextResponse.json(
