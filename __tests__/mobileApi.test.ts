@@ -280,9 +280,41 @@ describe("Mobile & Core Backend API Contracts", () => {
       expect(
         boardingPlatform({
           name: "Central Station",
+          properties: { platformName: "Platform 16" },
+        }),
+      ).toBe("16");
+      expect(
+        boardingPlatform({
+          name: "Central Station",
           properties: { platformName: "Central Station, Elizabeth St, Stand E" },
         }),
       ).toBe("E");
+      expect(
+        boardingPlatform({
+          name: "Manly Wharf",
+          properties: { platformName: "Wharf 2" },
+        }),
+      ).toBe("2");
+      expect(
+        boardingPlatform({
+          name: "Haymarket Light Rail Stop, Rawson Pl",
+          properties: { platformName: "Haymarket Light Rail Stop, Rawson Pl" },
+          disassembledName: "Haymarket Light Rail Stop, Rawson Pl",
+        }),
+      ).toBeUndefined();
+      expect(
+        boardingPlatform({
+          name: "Campbell Pde opp Curlewis St",
+          properties: { platformName: "Campbell Pde opp Curlewis St" },
+          disassembledName: "Campbell Pde opp Curlewis St",
+        }),
+      ).toBeUndefined();
+      expect(
+        boardingPlatform({
+          name: "Manly Wharf Hotel, East Esplanade",
+          disassembledName: "Manly Wharf Hotel, East Esplanade",
+        }),
+      ).toBeUndefined();
       expect(
         boardingPlatform({
           name: "Circular Quay, Wharf 3, Sydney",

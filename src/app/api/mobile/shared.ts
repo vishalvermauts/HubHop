@@ -403,43 +403,48 @@ function stopFrom(value: TfnswLocation | undefined): Stop | null {
 
 const cleanTime = (value: unknown): string | undefined => (typeof value === "string" && value ? value : undefined);
 
+const PLATFORM_KEYWORD_RE = /\b(?:platform|stand|wharf|bay|gate)\s+(\d{1,3}[A-Z]?(?:\s*[/-]\s*\d{1,3}[A-Z]?)?|[A-Z]\d{0,2}|East|West|North|South)\b(?:\s*,|\s*$)/i;
+const BARE_PLATFORM_ID_RE = /^(?:\d{1,3}[A-Z]?(?:\/\d{1,3}[A-Z]?)?|[A-Z]\d{0,2})$/i;
+const NON_PLATFORM_STREET_RE = /[,.]|\b(?:opp|at|near|before|after|st|rd|ave|pde|pl|dr|ln|ct|hwy|blvd|stop|station|wharf|interchange|light\s*rail)\b/i;
+
 export function boardingPlatform(location: TfnswLocation | undefined): string | undefined {
   if (!location) return undefined;
-  const extractLabel = (raw: string): string | undefined => {
-    const matched = raw.match(/\b(?:platform|stand|wharf)\s+([^,]+)(?:,|$)/i)?.[1]?.trim();
-    if (matched) return matched;
-    return raw.replace(/^(?:platform|stand|wharf)\s+/i, "").trim();
+  const extractLabel = (raw: string, allowBare: boolean): string | undefined => {
+    const matched = raw.match(PLATFORM_KEYWORD_RE)?.[1]?.replace(/\s+/g, "").trim();
+    if (matched && !RAW_PLATFORM_CODE_RE.test(matched) && !isRawInternalText(matched)) {
+      return matched;
+    }
+    if (!allowBare) return undefined;
+    const bare = raw.replace(/^(?:platform|stand|wharf|bay|gate)\s+/i, "").trim();
+    if (
+      bare &&
+      BARE_PLATFORM_ID_RE.test(bare) &&
+      !NON_PLATFORM_STREET_RE.test(bare) &&
+      !RAW_PLATFORM_CODE_RE.test(bare) &&
+      !isRawInternalText(bare)
+    ) {
+      return bare;
+    }
+    return undefined;
   };
 
   const explicit =
     sanitizeRiderText(location.properties?.platformName) ??
     sanitizeRiderText(location.properties?.plannedPlatformName);
   if (explicit) {
-    const candidate = extractLabel(explicit);
-    if (candidate && !RAW_PLATFORM_CODE_RE.test(candidate) && !isRawInternalText(candidate)) {
-      return candidate;
-    }
+    const candidate = extractLabel(explicit, true);
+    if (candidate) return candidate;
   }
 
   const name = String(location.name ?? "");
-  const label = name.match(/\b(?:platform|stand|wharf)\s+([^,]+)(?:,|$)/i)?.[1]?.trim();
-  if (label && !RAW_PLATFORM_CODE_RE.test(label) && !isRawInternalText(label)) {
-    return label;
-  }
+  const nameLabel = extractLabel(name, false);
+  if (nameLabel) return nameLabel;
 
   const fallbackRaw = location.properties?.platform ?? location.disassembledName;
   if (typeof fallbackRaw === "string") {
     const sanitized = sanitizeRiderText(fallbackRaw);
-    const cleaned = sanitized ? extractLabel(sanitized) : undefined;
-    if (
-      cleaned &&
-      cleaned.length <= 16 &&
-      !RAW_PLATFORM_CODE_RE.test(cleaned) &&
-      !isRawInternalText(cleaned) &&
-      !/^(?:undefined|null|none|-|—)$/i.test(cleaned)
-    ) {
-      return cleaned;
-    }
+    const cleaned = sanitized ? extractLabel(sanitized, true) : undefined;
+    if (cleaned) return cleaned;
   }
   return undefined;
 }
