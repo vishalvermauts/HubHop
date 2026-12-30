@@ -1,4 +1,5 @@
 import GtfsRealtimeBindings from "gtfs-realtime-bindings";
+import { calculateOpalFare } from "../../../utils/fareCalculator";
 
 export type TransitMode = "train" | "metro" | "bus" | "lightRail" | "ferry";
 export type Stop = { id: string; name: string; lat?: number; lon?: number };
@@ -17,6 +18,8 @@ export type MobileJourney = {
   calls: Call[]; platform?: string; status: string; departure?: string;
   expected?: string; serviceDate?: string; source?: "sydneytrains" | "buses";
   arrival?: string; durationMinutes?: number;
+  fare?: number;
+  isPeak?: boolean;
   legs?: Array<{
     mode: TransitMode | "walk" | "other";
     line: string;
@@ -66,6 +69,7 @@ let alertsCache: { value: ServiceAlert[]; expires: number } | null = null;
 
 const LIVE_WINDOW_MS = 3 * 60 * 60 * 1000;
 const PAST_DEPARTURE_GRACE_MS = 2 * 60 * 1000;
+const STALE_VEHICLE_MS = 30 * 60 * 1000;
 const STALE_ALERT_MS = 180 * 24 * 60 * 60 * 1000;
 const MAX_ALERTS = 50;
 
@@ -167,6 +171,49 @@ function isWithinLiveWindow(timeIso: string | undefined): boolean {
   const ms = Date.parse(timeIso);
   if (!Number.isFinite(ms)) return false;
   return ms - Date.now() <= LIVE_WINDOW_MS;
+}
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const earthRadiusKm = 6371;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * earthRadiusKm * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function journeyDistanceKm(calls: Call[]): number {
+  const coords = calls
+    .map((c) => c.stop)
+    .filter(
+      (s): s is Stop & { lat: number; lon: number } =>
+        typeof s.lat === "number" && Number.isFinite(s.lat) &&
+        typeof s.lon === "number" && Number.isFinite(s.lon),
+    );
+  if (coords.length < 2) return 15;
+  let total = 0;
+  for (let i = 1; i < coords.length; i++) {
+    total += haversineKm(coords[i - 1].lat, coords[i - 1].lon, coords[i].lat, coords[i].lon);
+  }
+  return total > 0 ? total : 15;
+}
+
+function sydneyWallClockDate(date: Date): Date {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Australia/Sydney",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const v = (type: string) => Number(parts.find((x) => x.type === type)?.value ?? 0);
+  const hour = v("hour") === 24 ? 0 : v("hour");
+  return new Date(v("year"), v("month") - 1, v("day"), hour, v("minute"), v("second"));
 }
 
 export function normalizeTripJourney(journey: any, source: "sydneytrains" | "buses" | undefined): MobileJourney | null {
@@ -293,12 +340,27 @@ export function normalizeTripJourney(journey: any, source: "sydneytrains" | "bus
     ? nowSydneyParts(planned).date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3")
     : undefined;
   const resolvedSource: "sydneytrains" | "buses" = source ?? (mode === "bus" ? "buses" : "sydneytrains");
+  const lineLabel = String(t.number ?? t.name ?? t.disassembledName ?? "Transit");
+  const rawTapOn = expected ?? departure ? new Date(expected ?? departure!) : new Date();
+  const tapOnTime = sydneyWallClockDate(Number.isNaN(rawTapOn.getTime()) ? new Date() : rawTapOn);
+  const fareMode = mode === "metro" ? "train" : mode;
+  const opalFare = calculateOpalFare({
+    mode: fareMode,
+    distanceKm: journeyDistanceKm(mapCalls),
+    origin: mapCalls[0]?.stop.name ?? String(first.name ?? ""),
+    destination: mapCalls.at(-1)?.stop.name ?? destination,
+    tapOnTime,
+    cardType: "adult",
+    lineName: lineLabel,
+  });
   const result: MobileJourney = {
     id: String(realtimeId ?? `${t.id ?? t.number ?? t.name ?? "service"}-${departure ?? "unknown"}`),
-    line: String(t.number ?? t.name ?? t.disassembledName ?? "Transit"), destination, mode,
+    line: lineLabel, destination, mode,
     calls: mapCalls, status, ...(departure ? { departure } : {}), ...(expected ? { expected } : {}),
     ...(arrival ? { arrival } : {}),
     ...(Number.isFinite(Date.parse(departure ?? "")) && Number.isFinite(Date.parse(arrival ?? "")) ? { durationMinutes: Math.max(0, Math.round((Date.parse(arrival!) - Date.parse(departure!)) / 60_000)) } : {}),
+    fare: Math.round(opalFare.totalFare * 100) / 100,
+    isPeak: opalFare.details.peakPeriod,
     legs: legs.map((item: any) => ({
       mode: classify(item),
       line: String(item.transportation?.number ?? item.transportation?.name ?? item.transportation?.disassembledName ?? classify(item)),
@@ -505,7 +567,16 @@ export async function liveVehicles(mode?: "train" | "bus", requestedTripId?: str
     }
   });
   if (errors.length === requestedFeeds.length) throw new Error("vehicle_feeds_unavailable");
-  return { vehicles, fetchedAt: Date.now(), ...(errors.length ? { unavailableFeeds: errors } : {}) };
+  const nowMs = Date.now();
+  const trainVehicles = vehicles.filter((v) => v.source === "sydneytrains");
+  const freshTrains = trainVehicles.filter(
+    (v) => typeof v.observedAt === "number" && nowMs - v.observedAt <= STALE_VEHICLE_MS,
+  );
+  const nonTrainVehicles = vehicles.filter((v) => v.source !== "sydneytrains");
+  const sortedVehicles = (
+    freshTrains.length > 0 ? [...freshTrains, ...nonTrainVehicles] : [...trainVehicles, ...nonTrainVehicles]
+  ).sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0));
+  return { vehicles: sortedVehicles, fetchedAt: nowMs, ...(errors.length ? { unavailableFeeds: errors } : {}) };
 }
 
 export async function exactTripUpdates(feed: FeedName, tripIds: string[]) {
