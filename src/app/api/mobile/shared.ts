@@ -29,6 +29,7 @@ export type MobileJourney = {
   arrival?: string; durationMinutes?: number;
   fare?: number;
   isPeak?: boolean;
+  path?: Array<[number, number]>;
   legs?: Array<{
     mode: TransitMode | "walk" | "other";
     line: string;
@@ -133,6 +134,7 @@ interface TfnswTripLeg {
   destination?: TfnswLocation;
   transportation?: TfnswTransportation;
   stopSequence?: TfnswLocation[];
+  coords?: unknown[];
   realtimeStatus?: string[];
 }
 
@@ -655,6 +657,28 @@ export function normalizeTripJourney(
       ? nowSydneyParts(planned).date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3")
       : undefined;
   const resolvedSource: "sydneytrains" | "buses" = source ?? (mode === "bus" ? "buses" : "sydneytrains");
+  const rawPath: Array<[number, number]> = [];
+  for (const item of transit) {
+    if (!Array.isArray(item.coords)) continue;
+    for (const pt of item.coords) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const lat = Number(pt[0]);
+      const lon = Number(pt[1]);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
+      const prev = rawPath.at(-1);
+      if (prev && Math.abs(prev[0] - lat) < 0.00003 && Math.abs(prev[1] - lon) < 0.00003) continue;
+      rawPath.push([Math.round(lat * 100000) / 100000, Math.round(lon * 100000) / 100000]);
+    }
+  }
+  const MAX_PATH_POINTS = 180;
+  const path: Array<[number, number]> =
+    rawPath.length <= MAX_PATH_POINTS
+      ? rawPath
+      : Array.from({ length: MAX_PATH_POINTS }, (_, idx) => {
+          const i = Math.round((idx * (rawPath.length - 1)) / (MAX_PATH_POINTS - 1));
+          return rawPath[i];
+        });
   const lineLabel = sanitizeRiderText(t.number ?? t.name ?? t.disassembledName) ?? "Transit";
   const rawTapOn = expected ?? departure ? new Date((expected ?? departure)!) : new Date();
   const tapOnTime = sydneyWallClockDate(Number.isNaN(rawTapOn.getTime()) ? new Date() : rawTapOn);
@@ -683,6 +707,7 @@ export function normalizeTripJourney(
       : {}),
     fare: Math.round(opalFare.totalFare * 100) / 100,
     isPeak: opalFare.details.peakPeriod,
+    ...(path.length >= 2 ? { path } : {}),
     legs: legs.map((item) => ({
       mode: classify(item),
       line:
