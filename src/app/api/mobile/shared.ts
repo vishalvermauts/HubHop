@@ -25,7 +25,7 @@ export type Call = {
 export type MobileJourney = {
   id: string; line: string; destination: string; mode: TransitMode;
   calls: Call[]; platform?: string; status: string; departure?: string;
-  expected?: string; serviceDate?: string; source?: "sydneytrains" | "buses";
+  expected?: string; serviceDate?: string; source?: string;
   arrival?: string; durationMinutes?: number;
   fare?: number;
   isPeak?: boolean;
@@ -675,7 +675,17 @@ export function normalizeTripJourney(
     planned && !Number.isNaN(planned.getTime())
       ? nowSydneyParts(planned).date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3")
       : undefined;
-  const resolvedSource: "sydneytrains" | "buses" = source ?? (mode === "bus" ? "buses" : "sydneytrains");
+  const resolvedSource: string =
+    source ??
+    (mode === "bus"
+      ? "buses"
+      : mode === "metro"
+        ? "metro"
+        : mode === "ferry"
+          ? "ferries"
+          : mode === "lightRail"
+            ? "lightrail"
+            : "sydneytrains");
   const rawPath: Array<[number, number]> = [];
   for (const item of transit) {
     if (!Array.isArray(item.coords)) continue;
@@ -1249,7 +1259,10 @@ export async function exactTripUpdates(feed: FeedName, tripIds: string[]) {
 export async function applyExactTripUpdates(journeys: MobileJourney[]) {
   const feedGroups = new Map<FeedName, MobileJourney[]>();
   for (const journey of journeys) {
-    const feed = journey.source ?? (journey.mode === "bus" ? "buses" : "sydneytrains");
+    if (journey.source !== "buses" && journey.source !== "sydneytrains" && journey.mode !== "bus" && journey.mode !== "train") {
+      continue;
+    }
+    const feed: FeedName = journey.source === "buses" || journey.mode === "bus" ? "buses" : "sydneytrains";
     feedGroups.set(feed, [...(feedGroups.get(feed) ?? []), journey]);
   }
   const outcomes = await Promise.allSettled(
