@@ -70,6 +70,22 @@ function isMajorStation(loc: LocationWithModes, normalizedQuery: string): boolea
   return false;
 }
 
+function isSchoolOnlyStop(loc: LocationWithModes): boolean {
+  const modes = getLocationModes(loc);
+  return modes.length > 0 && modes.every((m) => Number(m) === 11);
+}
+
+function queryMatchScore(loc: LocationWithModes, normalizedQuery: string): number {
+  if (!normalizedQuery) return 0;
+  const label = (loc.disassembledName || loc.name || "").trim().toLowerCase();
+  if (label === normalizedQuery || label === `${normalizedQuery} station` || label === `${normalizedQuery} wharf`) return 3;
+  if (label.startsWith(normalizedQuery)) return 2;
+  if (label.includes(normalizedQuery)) return 2;
+  const tokens = normalizedQuery.split(" ").filter((t) => t.length >= 2);
+  if (tokens.length > 0 && tokens.every((t) => label.includes(t))) return 1;
+  return 0;
+}
+
 function filterAndRankStops(locations: LocationWithModes[], query: string): LocationWithModes[] {
   const normalizedQuery = query.trim().toLowerCase().replace(/\s+/g, " ");
 
@@ -78,11 +94,16 @@ function filterAndRankStops(locations: LocationWithModes[], query: string): Loca
       if (!loc?.id) return false;
       if (NON_STOP_ID_PREFIX.test(loc.id)) return false;
       if (loc.type && NON_STOP_TYPES.has(loc.type.toLowerCase())) return false;
+      if (isSchoolOnlyStop(loc)) return false;
       return true;
     })
     .map(normalizeLocationModes);
 
   valid.sort((a, b) => {
+    const matchA = queryMatchScore(a, normalizedQuery);
+    const matchB = queryMatchScore(b, normalizedQuery);
+    if (matchA !== matchB) return matchB - matchA;
+
     const bestA = a.isBest === true ? 1 : 0;
     const bestB = b.isBest === true ? 1 : 0;
     if (bestA !== bestB) return bestB - bestA;
