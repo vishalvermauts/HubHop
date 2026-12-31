@@ -803,14 +803,24 @@ export async function tripJourneys(from: string, to: string, date?: string, time
   const dateParam = date ? asTfDate(date) : part.date;
   if (!dateParam) throw new Error("invalid_date");
   const timeParam = /^\d{2}:\d{2}$/.test(time ?? "") ? (time as string).replace(":", "") : part.time;
-  const excludedByMode: Record<TransitMode, string> = {
-    train: "2,4,5,7,9,11",
-    metro: "1,4,5,7,9,11",
-    lightRail: "1,2,5,7,9,11",
-    bus: "1,2,4,9,11",
-    ferry: "1,2,4,5,7,11",
+  const allMotIds = ["1", "2", "4", "5", "7", "9", "11"];
+  const allowedMotByMode: Record<TransitMode, string[]> = {
+    train: ["1"],
+    metro: ["2"],
+    lightRail: ["4"],
+    bus: ["5", "7"],
+    ferry: ["9"],
   };
-  const excludedModes = onlyMode ? (excludedByMode[onlyMode] ?? "11") : "11";
+  const excludedMotParams: Record<string, string> = {
+    excludedMeans: "checkbox",
+    exclMOT_11: "1",
+  };
+  if (onlyMode && allowedMotByMode[onlyMode]) {
+    const allowed = new Set(allowedMotByMode[onlyMode]);
+    for (const mot of allMotIds) {
+      if (!allowed.has(mot)) excludedMotParams[`exclMOT_${mot}`] = "1";
+    }
+  }
   const data = await tfnswJson("/v1/tp/trip", {
     outputFormat: "rapidJSON",
     coordOutputFormat: "EPSG:4326",
@@ -820,7 +830,7 @@ export async function tripJourneys(from: string, to: string, date?: string, time
     type_destination: "any",
     name_destination: to,
     calcNumberOfTrips: String(Math.max(1, Math.min(12, count))),
-    excludedModes,
+    ...excludedMotParams,
     depArrMacro: arriveBy ? "arr" : "dep",
     itdDate: dateParam,
     itdTime: timeParam,
