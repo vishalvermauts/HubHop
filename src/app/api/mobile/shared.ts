@@ -880,6 +880,19 @@ export async function departuresAt(station: string, date?: string, time?: string
       const stop = stopFrom(event.location ?? event.stopLocation ?? { id: station, name: station });
       const dest =
         sanitizeRiderText(event.transportation?.destination?.name) ?? "Unknown destination";
+      const rtId =
+        (event as { properties?: { RealtimeTripId?: string } }).properties?.RealtimeTripId ??
+        event.transportation?.properties?.RealtimeTripId;
+      const transportWithRt =
+        rtId && event.transportation
+          ? {
+              ...event.transportation,
+              properties: {
+                ...(event.transportation.properties ?? {}),
+                RealtimeTripId: rtId,
+              },
+            }
+          : event.transportation;
       const row: TfnswTripJourney = {
         legs: [
           {
@@ -897,7 +910,7 @@ export async function departuresAt(station: string, date?: string, time?: string
               },
             },
             destination: { name: dest },
-            transportation: event.transportation,
+            transportation: transportWithRt,
             realtimeStatus: event.realtimeStatus,
           },
         ],
