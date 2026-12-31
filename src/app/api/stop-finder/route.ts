@@ -192,7 +192,57 @@ export async function GET(request: NextRequest) {
     }
 
     const data = (await res.json()) as StopFinderResponse;
-    const cleaned = filterAndRankStops((data.locations ?? []) as LocationWithModes[], query);
+    let cleaned = filterAndRankStops((data.locations ?? []) as LocationWithModes[], query);
+
+    // If type_sf=stop returned only fuzzy/unrelated matches (e.g. regional stops for "Coogee Beach"),
+    // retry with type_sf=any so TfNSW can resolve landmarks/beaches/suburbs with real nearby stops.
+    const normQ = query.trim().toLowerCase().replace(/\s+/g, " ");
+    const hasExactOrTokenMatch = cleaned.some((loc) => queryMatchScore(loc, normQ) >= 1);
+    if (!hasExactOrTokenMatch) {
+      const anyUrl = new URL(TFNSW_STOP_FINDER);
+      anyUrl.searchParams.set("outputFormat", "rapidJSON");
+      anyUrl.searchParams.set("coordOutputFormat", "EPSG:4326");
+      anyUrl.searchParams.set("type_sf", "any");
+      anyUrl.searchParams.set("version", "10.2.1.42");
+      anyUrl.searchParams.set("name_sf", query);
+      const anyCtrl = new AbortController();
+      const anyTimer = setTimeout(() => anyCtrl.abort(), 6000);
+      try {
+        const anyRes = await fetch(anyUrl.toString(), {
+          headers: {
+            Authorization: `apikey ${process.env.TFNSW_API_KEY}`,
+            Accept: "application/json",
+          },
+          next: { revalidate: 0 },
+          signal: anyCtrl.signal,
+        });
+        if (anyRes.ok) {
+          const anyData = (await anyRes.json()) as StopFinderResponse;
+          const anyStops = ((anyData.locations ?? []) as LocationWithModes[])
+            .filter((loc) => loc?.id && !NON_STOP_ID_PREFIX.test(loc.id) && !isSchoolOnlyStop(loc))
+            .map(normalizeLocationModes);
+          const matchedAny = anyStops
+            .filter((loc) => queryMatchScore(loc, normQ) >= 1)
+            .sort((a, b) => {
+              const sA = queryMatchScore(a, normQ);
+              const sB = queryMatchScore(b, normQ);
+              if (sA !== sB) return sB - sA;
+              const pA = a.type === "stop" ? 1 : 0;
+              const pB = b.type === "stop" ? 1 : 0;
+              if (pA !== pB) return pB - pA;
+              return (b.matchQuality ?? 0) - (a.matchQuality ?? 0);
+            });
+          if (matchedAny.length > 0) {
+            cleaned = matchedAny.slice(0, 12);
+          }
+        }
+      } catch {
+        // Keep original results if fallback fails
+      } finally {
+        clearTimeout(anyTimer);
+      }
+    }
+
     return NextResponse.json({
       ...data,
       locations: cleaned,
