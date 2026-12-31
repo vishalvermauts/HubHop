@@ -15,7 +15,7 @@ export async function GET(request: Request) {
     const alerts = await serviceAlerts(line);
     return Response.json(
       { alerts, fetchedAt: Date.now() },
-      { headers: { "Cache-Control": "no-store" } },
+      { headers: { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300" } },
     );
   } catch {
     return errorResponse(

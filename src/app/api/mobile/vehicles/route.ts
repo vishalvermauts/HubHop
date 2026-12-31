@@ -74,7 +74,7 @@ export async function GET(request: Request) {
     const snapshot = await liveVehicles(mode, tripId, { bbox, limit });
     return Response.json(snapshot, {
       headers: {
-        "Cache-Control": tripId ? "no-store" : "public, max-age=10, s-maxage=10",
+        "Cache-Control": tripId ? "no-store" : "public, max-age=10, s-maxage=15, stale-while-revalidate=30",
       },
     });
   } catch {

@@ -20,7 +20,7 @@ export async function GET(request: Request) {
         applyExactTripUpdates(planned).catch(() => planned),
         new Promise<typeof planned>(resolve => { timeout = setTimeout(resolve, 650, planned); }),
       ]);
-      return Response.json({ journeys }, { headers: { "Cache-Control": "no-store" } });
+      return Response.json({ journeys }, { headers: { "Cache-Control": "public, s-maxage=20, stale-while-revalidate=60" } });
     } finally {
       clearTimeout(timeout);
     }
