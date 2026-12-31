@@ -50,9 +50,9 @@ export type OccupancyStatus =
   | "full";
 export type OccupancySummary = "quiet" | "moderate" | "busy" | "full";
 export type MobileVehicle = {
-  id: string; tripId: string; mode: "train" | "bus"; lat: number; lon: number;
+  id: string; tripId: string; mode: TransitMode; lat: number; lon: number;
   observedAt?: number; stopId?: string; stopSequence?: number;
-  currentStatus?: string; serviceDate?: string; source?: "sydneytrains" | "buses";
+  currentStatus?: string; serviceDate?: string; source?: string;
   occupancyStatus?: OccupancyStatus;
   occupancy?: OccupancySummary;
   routeId?: string;
@@ -189,6 +189,23 @@ interface FeedSnapshot {
 const API = "https://api.transport.nsw.gov.au";
 const feeds = ["sydneytrains", "buses"] as const;
 type FeedName = (typeof feeds)[number];
+
+type GtfsFeedSpec = {
+  key: string;
+  version: "v1" | "v2";
+  path: string;
+  mode: TransitMode;
+};
+
+const ALL_VEHICLE_FEEDS: readonly GtfsFeedSpec[] = [
+  { key: "sydneytrains", version: "v2", path: "sydneytrains", mode: "train" },
+  { key: "metro", version: "v2", path: "metro", mode: "metro" },
+  { key: "ferries", version: "v1", path: "ferries/sydneyferries", mode: "ferry" },
+  { key: "lightrail_iw", version: "v1", path: "lightrail/innerwest", mode: "lightRail" },
+  { key: "lightrail_cbd", version: "v1", path: "lightrail/cbdandsoutheast", mode: "lightRail" },
+  { key: "lightrail_parra", version: "v1", path: "lightrail/parramatta", mode: "lightRail" },
+  { key: "buses", version: "v1", path: "buses", mode: "bus" },
+] as const;
 type CacheEntry = { value: FeedSnapshot; expires: number };
 const vehicleCache = new Map<string, CacheEntry>();
 const pending = new Map<string, Promise<FeedSnapshot>>();
@@ -209,6 +226,8 @@ const TRAIN_ROUTE_PREFIXES: Record<string, string> = {
   BNK: "T3",
   ESI: "T4",
   CMB: "T5",
+  LDB: "T6",
+  BKL: "T6",
   OLP: "T7",
   APS: "T8",
   NTH: "T9",
@@ -1016,15 +1035,14 @@ export async function nearbyStops(lat: number, lon: number, radiusMeters = 2500,
   return hubs.length > 0 ? [...hubs, ...buses] : unique.sort(byDistance).slice(0, 5);
 }
 
-async function feedSnapshot(feed: FeedName, type: "vehiclepos" | "realtime"): Promise<FeedSnapshot> {
-  const cacheKey = `${feed}:${type}`;
+async function feedSnapshotByPath(key: string, version: "v1" | "v2", path: string, type: "vehiclepos" | "realtime"): Promise<FeedSnapshot> {
+  const cacheKey = `${key}:${type}`;
   const cached = vehicleCache.get(cacheKey);
   if (cached && cached.expires > Date.now()) return cached.value;
   const active = pending.get(cacheKey);
   if (active) return active;
   const task = (async () => {
-    const version = feed === "buses" ? "v1" : "v2";
-    const url = new URL(`${API}/${version}/gtfs/${type}/${feed}`);
+    const url = new URL(`${API}/${version}/gtfs/${type}/${path}`);
     const response = await upstream(url, 8000);
     if (!response.ok) throw new Error(`upstream_${response.status}`);
     const bytes = Buffer.from(await response.arrayBuffer());
@@ -1043,6 +1061,11 @@ async function feedSnapshot(feed: FeedName, type: "vehiclepos" | "realtime"): Pr
   }
 }
 
+async function feedSnapshot(feed: FeedName, type: "vehiclepos" | "realtime"): Promise<FeedSnapshot> {
+  const version = feed === "buses" ? "v1" : "v2";
+  return feedSnapshotByPath(feed, version, feed, type);
+}
+
 function cleanTrainRoute(raw?: string): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim().toUpperCase();
@@ -1051,9 +1074,21 @@ function cleanTrainRoute(raw?: string): string | undefined {
   return TRAIN_ROUTE_PREFIXES[prefix];
 }
 
-function cleanRouteName(rawRouteId: string, feed: FeedName): string | undefined {
-  if (feed === "sydneytrains") return cleanTrainRoute(rawRouteId);
-  if (feed === "buses" && rawRouteId.includes("_")) {
+function cleanRouteName(rawRouteId: string, feedKey: string): string | undefined {
+  if (feedKey === "sydneytrains") return cleanTrainRoute(rawRouteId);
+  if (feedKey === "metro") return "M1";
+  if (feedKey === "lightrail_iw") return "L1";
+  if (feedKey === "lightrail_cbd") {
+    if (/L3/i.test(rawRouteId)) return "L3";
+    if (/L2/i.test(rawRouteId)) return "L2";
+    return "L2/L3";
+  }
+  if (feedKey === "lightrail_parra") return "L4";
+  if (feedKey === "ferries") {
+    const m = rawRouteId.match(/\b(F\d{1,2})\b/i);
+    if (m) return m[1].toUpperCase();
+  }
+  if (feedKey === "buses" && rawRouteId.includes("_")) {
     const after = rawRouteId.split("_").slice(1).join("_").trim();
     if (after) return after;
   }
@@ -1088,20 +1123,24 @@ export function deriveVehicleLocationLabel(stopId?: string): string | undefined 
 }
 
 export async function liveVehicles(
-  mode?: "train" | "bus",
+  mode?: TransitMode,
   requestedTripId?: string,
   options?: { bbox?: VehicleBbox; limit?: number },
 ) {
-  const requestedFeeds = mode === "bus" ? (["buses"] as const) : mode === "train" ? (["sydneytrains"] as const) : feeds;
-  const snapshots = await Promise.allSettled(requestedFeeds.map((feed) => feedSnapshot(feed, "vehiclepos")));
+  const requestedFeeds = mode
+    ? ALL_VEHICLE_FEEDS.filter((spec) => spec.mode === mode)
+    : ALL_VEHICLE_FEEDS;
+  const snapshots = await Promise.allSettled(
+    requestedFeeds.map((spec) => feedSnapshotByPath(spec.key, spec.version, spec.path, "vehiclepos")),
+  );
   const vehicles: MobileVehicle[] = [];
   const errors: string[] = [];
   snapshots.forEach((result, index) => {
+    const spec = requestedFeeds[index];
     if (result.status === "rejected") {
-      errors.push(requestedFeeds[index]);
+      errors.push(spec.key);
       return;
     }
-    const feed = requestedFeeds[index];
     for (const entity of result.value.entities) {
       const v = entity.vehicle;
       const pos = v?.position;
@@ -1111,10 +1150,10 @@ export async function liveVehicles(
       const vehicle: MobileVehicle = {
         id: String(v.vehicle?.id ?? entity.id ?? tripId),
         tripId: String(tripId),
-        mode: feed === "buses" ? "bus" : "train",
+        mode: spec.mode,
         lat: Number(pos.latitude),
         lon: Number(pos.longitude),
-        source: feed,
+        source: spec.key,
       };
       const timestamp =
         typeof v.timestamp === "number"
@@ -1147,7 +1186,7 @@ export async function liveVehicles(
       const rawRouteId = typeof v.trip?.routeId === "string" ? v.trip.routeId.trim() : "";
       if (rawRouteId && !/^RTTA_/i.test(rawRouteId)) {
         vehicle.routeId = rawRouteId;
-        const cleanedRoute = cleanRouteName(rawRouteId, feed);
+        const cleanedRoute = cleanRouteName(rawRouteId, spec.key);
         if (cleanedRoute) vehicle.route = cleanedRoute;
       }
 

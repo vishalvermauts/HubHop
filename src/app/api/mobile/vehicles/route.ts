@@ -1,4 +1,4 @@
-import { apiKey, errorResponse, liveVehicles, type VehicleBbox } from "../shared";
+import { apiKey, errorResponse, liveVehicles, type TransitMode, type VehicleBbox } from "../shared";
 
 export const dynamic = "force-dynamic";
 
@@ -43,11 +43,19 @@ function parseBbox(params: URLSearchParams): { bbox?: VehicleBbox; error?: strin
 export async function GET(request: Request) {
   const params = new URL(request.url).searchParams;
   const rawMode = params.get("mode")?.trim().toLowerCase();
-  if (rawMode && rawMode !== "train" && rawMode !== "bus") {
-    return errorResponse("invalid_mode", "Mode must be train or bus.", 400);
+  const modeMap: Record<string, TransitMode> = {
+    train: "train",
+    bus: "bus",
+    metro: "metro",
+    ferry: "ferry",
+    lightrail: "lightRail",
+    light_rail: "lightRail",
+  };
+  if (rawMode && !modeMap[rawMode]) {
+    return errorResponse("invalid_mode", "Mode must be train, metro, lightRail, ferry, or bus.", 400);
   }
   const tripId = params.get("tripId")?.trim() || undefined;
-  const mode = rawMode as "train" | "bus" | undefined;
+  const mode = rawMode ? modeMap[rawMode] : undefined;
 
   const { bbox, error: bboxError } = parseBbox(params);
   if (bboxError) return errorResponse("invalid_bbox", bboxError, 400);
