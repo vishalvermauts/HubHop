@@ -1,6 +1,8 @@
-import { apiKey, applyExactTripUpdates, errorResponse, tripJourneys } from "../shared";
+import { apiKey, applyExactTripUpdates, errorResponse, tripJourneys, type TransitMode } from "../shared";
 
 export const dynamic = "force-dynamic";
+
+const ALLOWED_MODES = new Set<TransitMode>(["train", "metro", "lightRail", "bus", "ferry"]);
 
 export async function GET(request: Request) {
   const params = new URL(request.url).searchParams;
@@ -11,8 +13,10 @@ export async function GET(request: Request) {
   const date = params.get("date") ?? undefined;
   const time = params.get("time") ?? undefined;
   const arriveBy = /^(true|1|yes)$/i.test(params.get("arriveBy") ?? "");
+  const rawMode = params.get("mode")?.trim() as TransitMode | undefined;
+  const onlyMode = rawMode && ALLOWED_MODES.has(rawMode) ? rawMode : undefined;
   try {
-    const planned = await tripJourneys(from, to, date, time, arriveBy, 8);
+    const planned = await tripJourneys(from, to, date, time, arriveBy, 8, onlyMode);
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       // Trip planning already includes TfNSW estimates. Limit the wait for optional GTFS updates.

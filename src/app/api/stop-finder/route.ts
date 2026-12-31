@@ -195,51 +195,50 @@ export async function GET(request: NextRequest) {
     let cleaned = filterAndRankStops((data.locations ?? []) as LocationWithModes[], query);
 
     // If type_sf=stop returned only fuzzy/unrelated matches (e.g. regional stops for "Coogee Beach"),
-    // retry with type_sf=any so TfNSW can resolve landmarks/beaches/suburbs with real nearby stops.
+    // retry with the core locality term (dropping generic words like "beach"/"park"/"mall") so
+    // Sydney stops win over unrelated coastal towns 500km away.
     const normQ = query.trim().toLowerCase().replace(/\s+/g, " ");
     const hasExactOrTokenMatch = cleaned.some((loc) => queryMatchScore(loc, normQ) >= 1);
     if (!hasExactOrTokenMatch) {
-      const anyUrl = new URL(TFNSW_STOP_FINDER);
-      anyUrl.searchParams.set("outputFormat", "rapidJSON");
-      anyUrl.searchParams.set("coordOutputFormat", "EPSG:4326");
-      anyUrl.searchParams.set("type_sf", "any");
-      anyUrl.searchParams.set("version", "10.2.1.42");
-      anyUrl.searchParams.set("name_sf", query);
-      const anyCtrl = new AbortController();
-      const anyTimer = setTimeout(() => anyCtrl.abort(), 6000);
-      try {
-        const anyRes = await fetch(anyUrl.toString(), {
-          headers: {
-            Authorization: `apikey ${process.env.TFNSW_API_KEY}`,
-            Accept: "application/json",
-          },
-          next: { revalidate: 0 },
-          signal: anyCtrl.signal,
-        });
-        if (anyRes.ok) {
-          const anyData = (await anyRes.json()) as StopFinderResponse;
-          const anyStops = ((anyData.locations ?? []) as LocationWithModes[])
-            .filter((loc) => loc?.id && !NON_STOP_ID_PREFIX.test(loc.id) && !isSchoolOnlyStop(loc))
-            .map(normalizeLocationModes);
-          const matchedAny = anyStops
-            .filter((loc) => queryMatchScore(loc, normQ) >= 1)
-            .sort((a, b) => {
-              const sA = queryMatchScore(a, normQ);
-              const sB = queryMatchScore(b, normQ);
-              if (sA !== sB) return sB - sA;
-              const pA = a.type === "stop" ? 1 : 0;
-              const pB = b.type === "stop" ? 1 : 0;
-              if (pA !== pB) return pB - pA;
-              return (b.matchQuality ?? 0) - (a.matchQuality ?? 0);
-            });
-          if (matchedAny.length > 0) {
-            cleaned = matchedAny.slice(0, 12);
+      const coreQuery = normQ
+        .replace(/\b(?:beach|park|square|mall|plaza|centre|center|interchange|stn|station|wharf|stop)\b/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const retryTerms = [coreQuery && coreQuery !== normQ ? coreQuery : null, query.trim()].filter(
+        (t): t is string => Boolean(t),
+      );
+      for (const term of retryTerms) {
+        const retryUrl = new URL(TFNSW_STOP_FINDER);
+        retryUrl.searchParams.set("outputFormat", "rapidJSON");
+        retryUrl.searchParams.set("coordOutputFormat", "EPSG:4326");
+        retryUrl.searchParams.set("type_sf", term === coreQuery ? "stop" : "any");
+        retryUrl.searchParams.set("version", "10.2.1.42");
+        retryUrl.searchParams.set("name_sf", term);
+        const retryCtrl = new AbortController();
+        const retryTimer = setTimeout(() => retryCtrl.abort(), 6000);
+        try {
+          const retryRes = await fetch(retryUrl.toString(), {
+            headers: {
+              Authorization: `apikey ${process.env.TFNSW_API_KEY}`,
+              Accept: "application/json",
+            },
+            next: { revalidate: 0 },
+            signal: retryCtrl.signal,
+          });
+          if (retryRes.ok) {
+            const retryData = (await retryRes.json()) as StopFinderResponse;
+            const retryStops = filterAndRankStops((retryData.locations ?? []) as LocationWithModes[], term);
+            const matched = retryStops.filter((loc) => queryMatchScore(loc, term.toLowerCase()) >= 1);
+            if (matched.length > 0) {
+              cleaned = matched.slice(0, 12);
+              break;
+            }
           }
+        } catch {
+          // Keep original results if fallback fails
+        } finally {
+          clearTimeout(retryTimer);
         }
-      } catch {
-        // Keep original results if fallback fails
-      } finally {
-        clearTimeout(anyTimer);
       }
     }
 

@@ -795,7 +795,7 @@ export function asTfDate(value: string): string | null {
   return Number.isNaN(parsed.getTime()) ? null : nowSydneyParts(parsed).date;
 }
 
-export async function tripJourneys(from: string, to: string, date?: string, time?: string, arriveBy = false, count = 8) {
+export async function tripJourneys(from: string, to: string, date?: string, time?: string, arriveBy = false, count = 8, onlyMode?: TransitMode) {
   const now = new Date();
   const nowMs = now.getTime();
   const when = time ? new Date(time) : now;
@@ -803,6 +803,14 @@ export async function tripJourneys(from: string, to: string, date?: string, time
   const dateParam = date ? asTfDate(date) : part.date;
   if (!dateParam) throw new Error("invalid_date");
   const timeParam = /^\d{2}:\d{2}$/.test(time ?? "") ? (time as string).replace(":", "") : part.time;
+  const excludedByMode: Record<TransitMode, string> = {
+    train: "2,4,5,7,9,11",
+    metro: "1,4,5,7,9,11",
+    lightRail: "1,2,5,7,9,11",
+    bus: "1,2,4,9,11",
+    ferry: "1,2,4,5,7,11",
+  };
+  const excludedModes = onlyMode ? (excludedByMode[onlyMode] ?? "11") : "11";
   const data = await tfnswJson("/v1/tp/trip", {
     outputFormat: "rapidJSON",
     coordOutputFormat: "EPSG:4326",
@@ -812,7 +820,7 @@ export async function tripJourneys(from: string, to: string, date?: string, time
     type_destination: "any",
     name_destination: to,
     calcNumberOfTrips: String(Math.max(1, Math.min(12, count))),
-    excludedModes: "11",
+    excludedModes,
     depArrMacro: arriveBy ? "arr" : "dep",
     itdDate: dateParam,
     itdTime: timeParam,
