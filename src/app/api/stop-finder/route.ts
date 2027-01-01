@@ -77,12 +77,22 @@ function isSchoolOnlyStop(loc: LocationWithModes): boolean {
 
 function queryMatchScore(loc: LocationWithModes, normalizedQuery: string): number {
   if (!normalizedQuery) return 0;
-  const label = (loc.disassembledName || loc.name || "").trim().toLowerCase();
-  if (label === normalizedQuery || label === `${normalizedQuery} station` || label === `${normalizedQuery} wharf`) return 3;
-  if (label.startsWith(normalizedQuery)) return 2;
-  if (label.includes(normalizedQuery)) return 2;
+  const fullLabel = (loc.disassembledName || loc.name || "").trim().toLowerCase();
+  const baseLabel = fullLabel.split(",")[0]?.trim() || fullLabel;
+  if (
+    baseLabel === normalizedQuery ||
+    baseLabel === `${normalizedQuery} station` ||
+    baseLabel === `${normalizedQuery} wharf` ||
+    baseLabel === `${normalizedQuery} light rail`
+  ) {
+    return 4;
+  }
+  if (baseLabel.startsWith(normalizedQuery)) return 3;
   const tokens = normalizedQuery.split(" ").filter((t) => t.length >= 2);
-  if (tokens.length > 0 && tokens.every((t) => label.includes(t))) return 1;
+  if (baseLabel.includes(normalizedQuery)) return 2;
+  if (tokens.length > 0 && tokens.every((t) => baseLabel.includes(t))) return 2;
+  if (fullLabel.includes(normalizedQuery)) return 1;
+  if (tokens.length > 0 && tokens.every((t) => fullLabel.includes(t))) return 1;
   return 0;
 }
 
@@ -197,14 +207,14 @@ export async function GET(request: NextRequest) {
     const data = (await res.json()) as StopFinderResponse;
     let cleaned = filterAndRankStops((data.locations ?? []) as LocationWithModes[], query);
 
-    // If type_sf=stop returned only fuzzy/unrelated matches (e.g. regional stops for "Coogee Beach"),
-    // retry with the core locality term (dropping generic words like "beach"/"park"/"mall") so
-    // Sydney stops win over unrelated coastal towns 500km away.
+    // If type_sf=stop returned only fuzzy/suburb-only matches (e.g. regional stops for "Coogee Beach",
+    // or "Dulwich Grove Light Rail, Dulwich Hill" for "Dulwich Hill Light Rail"), retry with the core
+    // locality term (dropping generic words like "beach"/"light rail"/"station") so the actual hub wins.
     const normQ = query.trim().toLowerCase().replace(/\s+/g, " ");
-    const hasExactOrTokenMatch = cleaned.some((loc) => queryMatchScore(loc, normQ) >= 1);
+    const hasExactOrTokenMatch = cleaned.some((loc) => queryMatchScore(loc, normQ) >= 2);
     if (!hasExactOrTokenMatch) {
       const coreQuery = normQ
-        .replace(/\b(?:beach|park|square|mall|plaza|centre|center|interchange|stn|station|wharf|stop)\b/gi, " ")
+        .replace(/\b(?:light\s+rail|tram|metro|beach|park|square|mall|plaza|centre|center|interchange|stn|station|wharf|stop)\b/gi, " ")
         .replace(/\s+/g, " ")
         .trim();
       const retryTerms = [coreQuery && coreQuery !== normQ ? coreQuery : null, query.trim()].filter(

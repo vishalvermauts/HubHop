@@ -700,9 +700,19 @@ class SignalState(application: Application) : AndroidViewModel(application) {
         resetPositionPoll(clearSnapshot = false)
         open(NextScreen.LIVE)
         applyPolling()
-        if (initial.calls.size <= 2 && initial.destination.isNotBlank()) {
+        if (isTruncatedSummary(initial) && initial.destination.isNotBlank()) {
             enrichTrackedJourney(journey)
         }
+    }
+
+    private fun isTruncatedSummary(journey: Journey): Boolean {
+        if (journey.calls.size > 2) return false
+        if (journey.calls.size < 2) return true
+        val hasAllCoords = journey.calls.all { it.stop.lat != null && it.stop.lon != null }
+        val hasAllTimes = journey.calls.all { !it.time.isNullOrBlank() }
+        // A planned adjacent-stop trip (e.g. Town Hall -> Central, CQ -> Manly) already has
+        // arrival time, full stop coords, stop times, and route path — do not falsely warn.
+        return journey.arrival == null || !hasAllCoords || !hasAllTimes
     }
 
     private fun enrichTrackedJourney(base: Journey) {
@@ -784,6 +794,27 @@ class SignalState(application: Application) : AndroidViewModel(application) {
 
             val enriched = selectEnrichmentCandidate(base, options, baseDepEpoch, baseExpEpoch)
             if (enriched == null) {
+                // If a matching 2-stop journey IS returned, the service is genuinely adjacent (1 stop apart) — not unavailable.
+                val confirmedTwoStop = selectEnrichmentCandidate(
+                    base = base,
+                    options = options,
+                    baseDepEpoch = baseDepEpoch,
+                    baseExpEpoch = baseExpEpoch,
+                    allowEqualSize = true,
+                )
+                if (confirmedTwoStop != null) {
+                    val mergedComplete = mergeEnrichedSingleLegJourney(base, confirmedTwoStop)
+                    enrichmentError = null
+                    if (base.id.isNotBlank()) {
+                        enrichedJourneys[base.id] = mergedComplete
+                        if (mergedComplete.id.isNotBlank() && mergedComplete.id != base.id) {
+                            enrichedJourneys[mergedComplete.id] = mergedComplete
+                        }
+                    }
+                    if (trackedJourney?.id == base.id) trackedJourney = mergedComplete
+                    if (service?.id == base.id) service = service?.let { current -> mergeUpdatedJourney(current, mergedComplete) }
+                    return@launch
+                }
                 if (trackedJourney?.id == base.id) {
                     enrichmentError = lastError?.readable("Full stop list is unavailable for this service.")
                         ?: "Full stop list is unavailable for this service."
@@ -1936,8 +1967,12 @@ private fun selectEnrichmentCandidate(
     options: List<Journey>,
     baseDepEpoch: Long?,
     baseExpEpoch: Long?,
+    allowEqualSize: Boolean = false,
 ): Journey? {
-    val candidates = options.filter { it.calls.size > base.calls.size }
+    val candidates = options.filter {
+        if (allowEqualSize) it.calls.size >= base.calls.size && it.calls.size >= 2
+        else it.calls.size > base.calls.size
+    }
     if (candidates.isEmpty()) return null
     val transitLegCount: (Journey) -> Int = { j -> j.legs.count { it.mode != "walk" }.coerceAtLeast(1) }
     val byExactId = candidates

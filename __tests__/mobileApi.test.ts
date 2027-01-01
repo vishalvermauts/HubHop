@@ -1275,4 +1275,108 @@ describe("Mobile & Core Backend API Contracts", () => {
       await expect(dep200.json()).resolves.toEqual({ journeys: [] });
     });
   });
+
+  describe("420-route emulator audit regressions", () => {
+    it("retries core locality when stop-finder only returns suburb-suffix matches like Dulwich Grove for Dulwich Hill Light Rail", async () => {
+      const fetchMock = vi.fn().mockImplementation((input: string | URL) => {
+        const url = String(input);
+        if (url.includes("name_sf=Dulwich+Hill+Light+Rail")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              locations: [
+                {
+                  id: "10101622",
+                  disassembledName: "Dulwich Grove Light Rail, Dulwich Hill",
+                  name: "Dulwich Grove Light Rail, Dulwich Hill, Dulwich Hill",
+                  modes: [4, 5],
+                },
+              ],
+            }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            locations: [
+              {
+                id: "10101393",
+                disassembledName: "Dulwich Hill Station, Dulwich Hill",
+                name: "Dulwich Hill Station, Dulwich Hill, Dulwich Hill",
+                modes: [2, 4, 5],
+              },
+              {
+                id: "10101622",
+                disassembledName: "Dulwich Grove Light Rail, Dulwich Hill",
+                name: "Dulwich Grove Light Rail, Dulwich Hill, Dulwich Hill",
+                modes: [4, 5],
+              },
+            ],
+          }),
+        });
+      });
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      const res = await stopFinderGet(
+        new NextRequest("http://localhost/api/stop-finder?query=Dulwich+Hill+Light+Rail"),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { locations: Array<{ id: string; disassembledName?: string }> };
+      expect(body.locations[0]?.id).toBe("10101393");
+    });
+
+    it("falls back to full stop name when disassembledName is only 'Platform 2' and treats class 100 footpaths as walk", () => {
+      const airportTrip = normalizeTripJourney(
+        {
+          legs: [
+            {
+              transportation: { number: "T8", name: "T8 Airport & South Line", product: { class: 1 } },
+              origin: {
+                id: "2000343",
+                name: "Central Station, Platform 23, Sydney",
+                disassembledName: "Central Station, Platform 23",
+                departureTimePlanned: "2027-01-02T07:00:00Z",
+              },
+              stopSequence: [
+                {
+                  id: "2000343",
+                  name: "Central Station, Platform 23, Sydney",
+                  disassembledName: "Central Station, Platform 23",
+                  departureTimePlanned: "2027-01-02T07:00:00Z",
+                },
+                {
+                  id: "202092",
+                  name: "Domestic Airport Station, Platform 2, Mascot",
+                  disassembledName: "Platform 2",
+                  arrivalTimePlanned: "2027-01-02T07:09:00Z",
+                },
+              ],
+              destination: {
+                id: "202092",
+                name: "Domestic Airport Station, Platform 2, Mascot",
+                disassembledName: "Platform 2",
+                arrivalTimePlanned: "2027-01-02T07:09:00Z",
+              },
+            },
+          ],
+        },
+        "sydneytrains",
+      );
+      expect(airportTrip?.calls[1]?.stop.name).toBe("Domestic Airport Station, Platform 2, Mascot");
+
+      const footpathOnly = normalizeTripJourney(
+        {
+          legs: [
+            {
+              transportation: { name: "Footpath", product: { class: 100, name: "Footpath" } },
+              origin: { id: "200050", name: "St James Station, Sydney", departureTimePlanned: "2027-01-02T22:00:00Z" },
+              destination: { id: "2000441", name: "Barangaroo Wharf, Barangaroo", arrivalTimePlanned: "2027-01-02T22:21:00Z" },
+            },
+          ],
+        },
+        "sydneytrains",
+      );
+      expect(footpathOnly).toBeNull();
+    });
+  });
 });

@@ -404,13 +404,19 @@ function isHubLocation(name: string, id: string, modes: TransitMode[]): boolean 
 function stopFrom(value: TfnswLocation | undefined): Stop | null {
   if (!value?.id && !value?.name) return null;
   const id = String(value.id ?? value.name);
+  const barePlatformOnly = (candidate: unknown): boolean =>
+    typeof candidate === "string" &&
+    /^(?:platform|stand|wharf|bay|gate)\s+[A-Z0-9-]+$/i.test(candidate.trim());
+  const rawDisassembled =
+    value.disassembledName && !String(value.disassembledName).startsWith("undefined")
+      ? String(value.disassembledName)
+      : undefined;
   const rawName =
     value.properties?.STOP_NAME_WITH_PLACE ??
     value.properties?.STOP_NAME ??
-    (value.disassembledName && !String(value.disassembledName).startsWith("undefined")
-      ? value.disassembledName
-      : undefined) ??
+    (rawDisassembled && !barePlatformOnly(rawDisassembled) ? rawDisassembled : undefined) ??
     value.name ??
+    rawDisassembled ??
     value.id;
   const name = sanitizeRiderText(String(rawName ?? "")) ?? sanitizeRiderText(value.name) ?? "Transit Stop";
   const modes = extractLocationModes(value);
@@ -607,10 +613,10 @@ export function normalizeTripJourney(
 ): MobileJourney | null {
   const legs = Array.isArray(journey?.legs) ? journey.legs : [];
   const classify = (item: TfnswTripLeg): TransitMode | "walk" | "other" => {
-    if (!item?.transportation || item?.transportation?.product?.class === 99) return "walk";
-    if (isNightRideRoute(item.transportation)) return "bus";
     const cls = Number(item?.transportation?.product?.class);
     const text = `${item?.transportation?.product?.name ?? ""} ${item?.transportation?.name ?? ""} ${item?.transportation?.disassembledName ?? ""}`.toLowerCase();
+    if (!item?.transportation || cls === 99 || cls === 100 || /footpath|\bwalk(?:ing)?\b/.test(text)) return "walk";
+    if (isNightRideRoute(item.transportation)) return "bus";
     if (cls === 5 || cls === 6 || /bus|coach|nightride/.test(text)) return "bus";
     if (/metro/.test(text) || cls === 2 || cls === 7) return "metro";
     if (/light.?rail|tram/.test(text) || cls === 4) return "lightRail";
