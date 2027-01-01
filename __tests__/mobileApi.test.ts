@@ -1348,6 +1348,10 @@ describe("Mobile & Core Backend API Contracts", () => {
                   id: "202092",
                   name: "Domestic Airport Station, Platform 2, Mascot",
                   disassembledName: "Platform 2",
+                  properties: {
+                    STOP_NAME_WITH_PLACE: "Platform 2",
+                    STOP_NAME: "Platform 2",
+                  },
                   arrivalTimePlanned: "2027-01-02T07:09:00Z",
                 },
               ],
@@ -1355,6 +1359,10 @@ describe("Mobile & Core Backend API Contracts", () => {
                 id: "202092",
                 name: "Domestic Airport Station, Platform 2, Mascot",
                 disassembledName: "Platform 2",
+                properties: {
+                  STOP_NAME_WITH_PLACE: "Platform 2",
+                  STOP_NAME: "Platform 2",
+                },
                 arrivalTimePlanned: "2027-01-02T07:09:00Z",
               },
             },

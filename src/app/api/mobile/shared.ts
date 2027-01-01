@@ -411,12 +411,15 @@ function stopFrom(value: TfnswLocation | undefined): Stop | null {
     value.disassembledName && !String(value.disassembledName).startsWith("undefined")
       ? String(value.disassembledName)
       : undefined;
+  const nameCandidates = [
+    value.properties?.STOP_NAME_WITH_PLACE,
+    value.properties?.STOP_NAME,
+    rawDisassembled,
+    value.name,
+  ].filter((c): c is string => typeof c === "string" && c.trim().length > 0);
   const rawName =
-    value.properties?.STOP_NAME_WITH_PLACE ??
-    value.properties?.STOP_NAME ??
-    (rawDisassembled && !barePlatformOnly(rawDisassembled) ? rawDisassembled : undefined) ??
-    value.name ??
-    rawDisassembled ??
+    nameCandidates.find((c) => !barePlatformOnly(c)) ??
+    nameCandidates[0] ??
     value.id;
   const name = sanitizeRiderText(String(rawName ?? "")) ?? sanitizeRiderText(value.name) ?? "Transit Stop";
   const modes = extractLocationModes(value);
