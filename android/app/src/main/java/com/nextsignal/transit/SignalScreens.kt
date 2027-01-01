@@ -60,6 +60,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -119,9 +120,10 @@ internal fun cleanRiderLabel(raw: String?, fallback: String = ""): String {
     return cleaned.ifBlank { fallback }
 }
 
-internal fun formatDistanceAway(meters: Int?): String? {
+internal fun formatDistanceAway(meters: Int?, approximate: Boolean = false): String? {
     if (meters == null || meters < 0) return null
-    return if (meters < 1000) "$meters m away" else String.format(Locale.ROOT, "%.1f km away", meters / 1000.0)
+    val prefix = if (approximate) "~" else ""
+    return if (meters < 1000) "$prefix$meters m away" else String.format(Locale.ROOT, "%s%.1f km away", prefix, meters / 1000.0)
 }
 
 internal fun closestBadgeLabel(mode: VehicleMode?): String = when (mode) {
@@ -490,11 +492,24 @@ fun OnboardingScreen(
     onClearWorkQuery: () -> Unit,
     onSelectWork: (Stop) -> Unit,
     onComplete: (Stop?, Stop?) -> Unit,
+    step: Int = 0,
+    onStepChange: (Int) -> Unit = {},
+    selectedHome: Stop? = null,
 ) {
-    var step by remember { mutableIntStateOf(0) }
-    var home by remember { mutableStateOf(selectedStation) }
-    var work by remember { mutableStateOf(selectedWork) }
+    var currentStep by rememberSaveable { mutableIntStateOf(step) }
+    LaunchedEffect(step) {
+        currentStep = step
+    }
     val totalSteps = 3
+    fun setStep(next: Int) {
+        val clamped = next.coerceIn(0, totalSteps - 1)
+        currentStep = clamped
+        onStepChange(clamped)
+    }
+    val home = selectedHome ?: selectedStation
+    val work = selectedWork
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -537,9 +552,9 @@ fun OnboardingScreen(
                     Box(
                         Modifier
                             .height(4.dp)
-                            .width(if (index == step) 28.dp else 10.dp)
+                            .width(if (index == currentStep) 28.dp else 10.dp)
                             .clip(CircleShape)
-                            .background(if (index <= step) SignalPrimary else MaterialTheme.colorScheme.outlineVariant),
+                            .background(if (index <= currentStep) SignalPrimary else MaterialTheme.colorScheme.outlineVariant),
                     )
                 }
             }
@@ -551,7 +566,7 @@ fun OnboardingScreen(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                when (step) {
+                when (currentStep) {
                     0 -> {
                         item {
                             Text(
@@ -654,7 +669,8 @@ fun OnboardingScreen(
                                         stationMatches.take(5).forEachIndexed { idx, stop ->
                                             if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                             SuggestionRow(stop) {
-                                                home = stop
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
                                                 onSelectHome(stop)
                                             }
                                         }
@@ -666,7 +682,8 @@ fun OnboardingScreen(
                             OnboardingQuickPicks(
                                 selected = home,
                                 onSelect = { stop ->
-                                    home = stop
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
                                     onSelectHome(stop)
                                 },
                             )
@@ -726,7 +743,8 @@ fun OnboardingScreen(
                                         workMatches.take(5).forEachIndexed { idx, stop ->
                                             if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                             SuggestionRow(stop) {
-                                                work = stop
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
                                                 onSelectWork(stop)
                                             }
                                         }
@@ -738,12 +756,13 @@ fun OnboardingScreen(
                             OnboardingQuickPicks(
                                 selected = work,
                                 onSelect = { stop ->
-                                    work = stop
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
                                     onSelectWork(stop)
                                 },
                             )
                         }
-                        if (home != null && work != null && home!!.id != work!!.id) {
+                        if (home != null && work != null && home.id != work.id) {
                             item {
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
@@ -754,8 +773,8 @@ fun OnboardingScreen(
                                 ) {
                                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Text("Shortcuts to be added", style = MaterialTheme.typography.labelSmall, color = SignalMuted, fontWeight = FontWeight.Bold)
-                                        Text("Home → Work · ${home!!.name} → ${work!!.name}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = SignalInk)
-                                        Text("Work → Home · ${work!!.name} → ${home!!.name}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = SignalInk)
+                                        Text("Home → Work · ${home.name} → ${work.name}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = SignalInk)
+                                        Text("Work → Home · ${work.name} → ${home.name}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = SignalInk)
                                     }
                                 }
                             }
@@ -772,9 +791,9 @@ fun OnboardingScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (step > 0) {
+                if (currentStep > 0) {
                     OutlinedButton(
-                        onClick = { step -= 1 },
+                        onClick = { setStep(currentStep - 1) },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.height(50.dp),
                     ) {
@@ -783,7 +802,11 @@ fun OnboardingScreen(
                 }
                 Button(
                     onClick = {
-                        if (step < totalSteps - 1) step += 1 else onComplete(home, work?.takeIf { it.id != home?.id })
+                        if (currentStep < totalSteps - 1) {
+                            setStep(currentStep + 1)
+                        } else {
+                            onComplete(home, work?.takeIf { it.id != home?.id })
+                        }
                     },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -792,7 +815,7 @@ fun OnboardingScreen(
                 ) {
                     Text(
                         when {
-                            step < totalSteps - 1 -> "Next"
+                            currentStep < totalSteps - 1 -> "Next"
                             work != null -> "Save & go to Home"
                             else -> "Go to Home"
                         },
@@ -949,11 +972,20 @@ fun DeparturesScreen(
     alertCount: Int = 0,
     onRetry: () -> Unit = {},
     onOpenSaved: () -> Unit = {},
+    departuresFromCache: Boolean = false,
+    lastFetchedAt: Long? = null,
+    homeStation: Stop? = null,
+    onReturnToHome: () -> Unit = {},
+    nearbyLocationInfo: NearbyLocationResult? = null,
+    onRequestPreciseLocation: () -> Unit = {},
+    savedTripAlerts: List<ServiceAlert> = emptyList(),
 ) {
-    var mode by remember { mutableStateOf<VehicleMode?>(null) }
+    var mode by rememberSaveable { mutableStateOf<VehicleMode?>(null) }
     var managingRoutes by remember { mutableStateOf(false) }
-    var showAllDepartures by remember { mutableStateOf(false) }
+    var showAllDepartures by rememberSaveable { mutableStateOf(false) }
+    var lastStationId by rememberSaveable { mutableStateOf(station.id) }
     val now = rememberDepartureClock()
+    val twelve = LocalTwelveHourClock.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val availableModes = remember(departures) { departures.map { it.mode }.toSet() }
@@ -961,14 +993,17 @@ fun DeparturesScreen(
         if (mode != null && mode !in availableModes) mode = null
     }
     LaunchedEffect(station.id) {
-        showAllDepartures = false
+        if (lastStationId != station.id) {
+            lastStationId = station.id
+            showAllDepartures = false
+        }
     }
     val stationBase = remember(station.name) {
         station.name.substringBefore(',')
             .replace(Regex("\\s+Station$", RegexOption.IGNORE_CASE), "")
             .trim()
     }
-    val visible = departures
+    val visible = upcomingDepartures(departures, now)
         .filter { mode == null || it.mode == mode }
         .filterNot { journey ->
             journey.mode == VehicleMode.BUS &&
@@ -1017,15 +1052,63 @@ fun DeparturesScreen(
         if (nearby.isNotEmpty() && query.isBlank()) {
             val closest = nearby.first()
             val restNearby = nearby.drop(1)
+            val isApproximate = nearbyLocationInfo?.isApproximate == true
+            val isRecentLocation = (nearbyLocationInfo?.ageMs ?: 0L) > 60_000L
             item {
                 AnimatedVisibility(visible = nearby.isNotEmpty() && query.isBlank()) {
                     Column(
                         modifier = Modifier.fillMaxWidth().animateContentSize(),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        if (isApproximate || isRecentLocation) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = SignalAmber.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(0.75.dp, SignalAmber.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                            ) {
+                                Row(
+                                    Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        if (isApproximate) {
+                                            Text(
+                                                "Approximate location — choose your stop",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = SignalInk,
+                                            )
+                                        }
+                                        if (isRecentLocation) {
+                                            Text(
+                                                "Using recent location — tap Nearby to refresh",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = SignalMuted,
+                                            )
+                                        }
+                                    }
+                                    if (isApproximate) {
+                                        TextButton(
+                                            onClick = onRequestPreciseLocation,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Text(
+                                                "Use precise location",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         NearbyHighlightCard(
                             stop = closest,
                             isActiveStation = closest.id == station.id,
+                            approximate = isApproximate,
                             onClick = { onSelectStop(closest) },
                         )
                         if (restNearby.isNotEmpty()) {
@@ -1046,7 +1129,7 @@ fun DeparturesScreen(
                                     )
                                     restNearby.forEach { stop ->
                                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.6.dp)
-                                        SuggestionRow(stop) { onSelectStop(stop) }
+                                        SuggestionRow(stop, approximate = isApproximate) { onSelectStop(stop) }
                                     }
                                 }
                             }
@@ -1147,7 +1230,7 @@ fun DeparturesScreen(
                         }
                     } else {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(savedCommutes.take(8), key = { it.id }) { commute ->
+                            itemsIndexed(savedCommutes.take(8), key = { idx, item -> "${item.id}:$idx" }) { _, commute ->
                                 Surface(
                                     onClick = { if (!managingRoutes) onOpenCommute(commute) },
                                     shape = RoundedCornerShape(16.dp),
@@ -1230,6 +1313,50 @@ fun DeparturesScreen(
                 }
             }
 
+            // Saved trip disruption card (when Journey alerts toggle is on and matching alerts exist)
+            if (savedTripAlerts.isNotEmpty()) {
+                item {
+                    val topAlert = savedTripAlerts.first()
+                    Surface(
+                        onClick = onOpenAlerts,
+                        shape = RoundedCornerShape(14.dp),
+                        color = SignalAmber.copy(alpha = 0.12f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, SignalAmber.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(SignalAmber),
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    "Saved trip alert (${savedTripAlerts.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SignalInk,
+                                )
+                                Text(
+                                    cleanRiderLabel(topAlert.title, "Disruption on your saved route"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SignalMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text("View →", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = SignalPrimary)
+                        }
+                    }
+                }
+            }
+
             // Active alerts strip (compact 1-line link)
             item {
                 AnimatedVisibility(visible = alertCount > 0) {
@@ -1263,6 +1390,21 @@ fun DeparturesScreen(
                         }
                     }
                 }
+            }
+        }
+
+        if (homeStation != null && homeStation.id.isNotBlank() && homeStation.id != station.id && query.isBlank()) {
+            item {
+                val homeLabel = cleanRiderLabel(homeStation.name.substringBefore(','), "Home")
+                FilterChip(
+                    selected = false,
+                    onClick = onReturnToHome,
+                    leadingIcon = {
+                        SignalGlyph("home", Modifier.size(15.dp), SignalPrimary)
+                    },
+                    label = { Text("Home: $homeLabel", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    colors = signalFilterChipColors(),
+                )
             }
         }
 
@@ -1328,28 +1470,41 @@ fun DeparturesScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        PulsingLiveDot(color = SignalLiveGreen, active = error == null)
+                        val isTrulyLive = !departuresFromCache && error == null && lastFetchedAt != null
+                        val savedTimeLabel = lastFetchedAt?.let {
+                            riderTime(Instant.ofEpochMilli(it).toString(), twelve, "")
+                        }?.takeIf { it.isNotBlank() }
+                        val dotColor = when {
+                            isTrulyLive -> SignalLiveGreen
+                            departuresFromCache || error != null -> SignalAmber
+                            else -> MaterialTheme.colorScheme.outline
+                        }
+                        PulsingLiveDot(color = dotColor, active = isTrulyLive)
                         Spacer(Modifier.width(6.dp))
                         val nextUp = visible.firstOrNull {
                             !it.status.equals("Cancelled", true) &&
                                 departureCountdown(it.expected ?: it.departure, now) != "Departed"
                         }
-                        val summary = if (nextUp != null) {
-                            val nextTime = nextUp.expected ?: nextUp.departure
-                            val nextCd = departureCountdown(nextTime, now)
-                                ?.replace("Departs in ", "in ")
-                                ?.replace(" min", "m")
-                                ?.replace("Due now", "now")
-                                .orEmpty()
-                            val nextPlat = formatPlatform(nextUp.platform, nextUp.mode.name.lowercase())
-                            val code = extractLineCode(nextUp.line, nextUp.mode.name.lowercase())
-                            listOfNotNull(
-                                "Live",
-                                "Next $code $nextCd".trim().takeIf { nextCd.isNotEmpty() },
-                                nextPlat,
-                            ).joinToString(" · ")
-                        } else {
-                            "Live departures"
+                        val summary = when {
+                            isTrulyLive && nextUp != null -> {
+                                val nextTime = nextUp.expected ?: nextUp.departure
+                                val nextCd = departureCountdown(nextTime, now)
+                                    ?.replace("Departs in ", "in ")
+                                    ?.replace(" min", "m")
+                                    ?.replace("Due now", "now")
+                                    .orEmpty()
+                                val nextPlat = formatPlatform(nextUp.platform, nextUp.mode.name.lowercase())
+                                val code = extractLineCode(nextUp.line, nextUp.mode.name.lowercase())
+                                listOfNotNull(
+                                    "Live",
+                                    "Next $code $nextCd".trim().takeIf { nextCd.isNotEmpty() },
+                                    nextPlat,
+                                ).joinToString(" · ")
+                            }
+                            isTrulyLive -> "Live departures"
+                            departuresFromCache -> if (savedTimeLabel != null) "Updating · saved $savedTimeLabel" else "Updating…"
+                            error != null -> if (savedTimeLabel != null) "Saved at $savedTimeLabel" else "Offline"
+                            else -> "Checking live times…"
                         }
                         Text(
                             summary,
@@ -1444,7 +1599,12 @@ fun DeparturesScreen(
             VehicleMode.METRO in station.modes ||
             stationGlyphMode == VehicleMode.TRAIN ||
             stationGlyphMode == VehicleMode.METRO
-        val noTrainsOrMetroSoon = visible.none { it.mode == VehicleMode.TRAIN || it.mode == VehicleMode.METRO }
+        val nextRailEpoch = departures
+            .filter { it.mode == VehicleMode.TRAIN || it.mode == VehicleMode.METRO }
+            .mapNotNull { departureEpoch(it.expected ?: it.departure) }
+            .filter { it >= now - 60_000L }
+            .minOrNull()
+        val noTrainsOrMetroSoon = nextRailEpoch == null || (nextRailEpoch - now) > 45 * 60_000L
         if (isTrainOrMetroStation && noTrainsOrMetroSoon && nearbyBusDepartures.isNotEmpty() && (mode == null || mode == VehicleMode.TRAIN || mode == VehicleMode.BUS)) {
             item {
                 Surface(
@@ -1504,7 +1664,16 @@ fun DeparturesScreen(
         }
 
         if (visible.isEmpty() && !isLoading && error == null) {
-            item { EmptyNote("No departures found", "Try another transport mode or station.") }
+            item {
+                if (departures.isNotEmpty()) {
+                    EmptyNote(
+                        "No upcoming departures",
+                        "All saved departures have already left. Retry when online for current services.",
+                    )
+                } else {
+                    EmptyNote("No departures found", "Try another transport mode or station.")
+                }
+            }
         }
 
         if (shownDepartures.isNotEmpty()) {
@@ -1778,9 +1947,27 @@ fun PlannerScreen(
     arriveBy: Boolean = false,
     onScheduleChange: (String?, String?, Boolean) -> Unit = { _, _, _ -> },
     onSeftonLive: () -> Unit = {},
+    isCommuteSaved: Boolean = false,
+    onSaveCommute: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val calendar = Calendar.getInstance()
+    val launchTimePicker = { enableArriveByOnPick: Boolean ->
+        val selected = runCatching { LocalTime.parse(departureTime) }.getOrNull()
+        android.app.TimePickerDialog(
+            context,
+            { _, hour, minute ->
+                onScheduleChange(
+                    departureDate,
+                    String.format(Locale.ROOT, "%02d:%02d", hour, minute),
+                    if (enableArriveByOnPick) true else arriveBy,
+                )
+            },
+            selected?.hour ?: calendar.get(Calendar.HOUR_OF_DAY),
+            selected?.minute ?: calendar.get(Calendar.MINUTE),
+            android.text.format.DateFormat.is24HourFormat(context),
+        ).show()
+    }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -1832,7 +2019,18 @@ fun PlannerScreen(
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp)),
             ) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("When", fontWeight = FontWeight.SemiBold, color = SignalInk)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("When", fontWeight = FontWeight.SemiBold, color = SignalInk, modifier = Modifier.weight(1f))
+                        if (departureDate != null || departureTime != null || arriveBy) {
+                            TextButton(
+                                onClick = { onScheduleChange(null, null, false) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text("Leave now", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
@@ -1857,22 +2055,7 @@ fun PlannerScreen(
                             Text(departureDate ?: "Today")
                         }
                         OutlinedButton(
-                            onClick = {
-                                val selected = runCatching { LocalTime.parse(departureTime) }.getOrNull()
-                                android.app.TimePickerDialog(
-                                    context,
-                                    { _, hour, minute ->
-                                        onScheduleChange(
-                                            departureDate,
-                                            String.format(Locale.ROOT, "%02d:%02d", hour, minute),
-                                            arriveBy,
-                                        )
-                                    },
-                                    selected?.hour ?: calendar.get(Calendar.HOUR_OF_DAY),
-                                    selected?.minute ?: calendar.get(Calendar.MINUTE),
-                                    android.text.format.DateFormat.is24HourFormat(context),
-                                ).show()
-                            },
+                            onClick = { launchTimePicker(false) },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                         ) {
@@ -1883,7 +2066,13 @@ fun PlannerScreen(
                         Text("Arrive by", Modifier.weight(1f), color = SignalInk)
                         Switch(
                             checked = arriveBy,
-                            onCheckedChange = { onScheduleChange(departureDate, departureTime, it) },
+                            onCheckedChange = { checked ->
+                                if (checked && departureTime == null) {
+                                    launchTimePicker(true)
+                                } else {
+                                    onScheduleChange(departureDate, departureTime, checked)
+                                }
+                            },
                         )
                     }
                 }
@@ -1898,6 +2087,22 @@ fun PlannerScreen(
                 shape = RoundedCornerShape(14.dp),
             ) {
                 Text(if (isLoading) "Finding routes…" else "Find a trip", fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        if (origin != null && destination != null && origin.id != destination.id) {
+            item {
+                OutlinedButton(
+                    onClick = onSaveCommute,
+                    enabled = !isCommuteSaved,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text(
+                        if (isCommuteSaved) "Saved in My routes" else "Save to My routes",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
 
@@ -1920,10 +2125,10 @@ fun JourneyResultsScreen(
     onTrackJourney: (Journey) -> Unit,
     onEdit: () -> Unit,
     onRetry: () -> Unit = {},
+    isCommuteSaved: Boolean = false,
+    onSaveCommute: () -> Unit = {},
 ) {
     val now = rememberDepartureClock()
-    val focusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
     val (upcoming, previous) = journeys.partition {
         (departureEpoch(it.expected ?: it.departure) ?: now) >= now - 60_000 && !it.status.equals("Cancelled", true)
     }
@@ -1946,6 +2151,23 @@ fun JourneyResultsScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
                 TextButton(onClick = onEdit) { Text("Edit") }
+            }
+        }
+        if (origin != null && destination != null && origin.id != destination.id) {
+            item {
+                OutlinedButton(
+                    onClick = onSaveCommute,
+                    enabled = !isCommuteSaved,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        if (isCommuteSaved) "Route saved" else "Save route",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
         if (error != null && journeys.isEmpty()) {
@@ -2175,6 +2397,8 @@ fun ServiceDetailsScreen(
     isSaved: Boolean,
     onTrack: () -> Unit,
     onSave: () -> Unit,
+    lastRefreshedAt: Long? = null,
+    refreshError: String? = null,
 ) {
     val legs = journey.legs.filter { it.mode != "walk" }
     val hasTransfer = legs.size > 1
@@ -2239,6 +2463,23 @@ fun ServiceDetailsScreen(
                     ) {
                         Tag(journey.status.ifBlank { "Scheduled" })
                         if (!journey.occupancy.isNullOrBlank()) OccupancyBars(journey.occupancy)
+                    }
+                    if (lastRefreshedAt != null) {
+                        val updatedLabel = riderTime(Instant.ofEpochMilli(lastRefreshedAt).toString(), twelve, "")
+                        if (updatedLabel.isNotBlank()) {
+                            Text(
+                                "Updated $updatedLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SignalMuted,
+                            )
+                        }
+                    }
+                    if (!refreshError.isNullOrBlank()) {
+                        Text(
+                            refreshError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SignalAmber,
+                        )
                     }
                 }
             }
@@ -2444,6 +2685,10 @@ fun SavedScreen(
     onRemoveTimetable: (Timetable) -> Unit,
     onRemoveJourney: (Journey) -> Unit,
 ) {
+    val sydneyZone = ZoneId.of("Australia/Sydney")
+    val today = remember { LocalDate.now(sydneyZone).toString() }
+    val twelve = LocalTwelveHourClock.current
+
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -2458,7 +2703,13 @@ fun SavedScreen(
         if (timetables.isEmpty()) {
             item { EmptyNote("No saved timetables", "Open a station timetable and save it for offline use.") }
         }
-        itemsIndexed(timetables, key = { index, timetable -> "${timetable.station.id}:${timetable.date}:$index" }) { _, timetable ->
+        itemsIndexed(
+            timetables,
+            key = { index, timetable ->
+                val effectiveId = timetable.requestedStationId?.takeIf { it.isNotBlank() } ?: timetable.station.id
+                "${effectiveId}:${timetable.date}:$index"
+            },
+        ) { _, timetable ->
             SavedItem(
                 title = timetable.station.name,
                 subtitle = "${timetable.date} · ${timetable.journeys.size} services · available offline",
@@ -2479,15 +2730,21 @@ fun SavedScreen(
         if (journeys.isEmpty()) {
             item { EmptyNote("No favourite services", "Save a service to keep it close at hand.") }
         }
-        itemsIndexed(journeys, key = { index, journey -> "fav:${journey.id}:$index" }) { _, journey ->
+        itemsIndexed(journeys, key = { index, journey -> "fav:${journeyFavoriteKey(journey)}:$index" }) { _, journey ->
             val lineCode = extractLineCode(journey.line, journey.mode.name)
             val destination = cleanRiderLabel(
                 journey.destination.substringBefore(','),
                 friendlyModeLabel(journey.line, journey.mode.name),
             )
+            val serviceDate = journey.serviceDate?.takeIf { it.isNotBlank() }
+                ?: journey.departure?.let { raw ->
+                    runCatching { OffsetDateTime.parse(raw).atZoneSameInstant(sydneyZone).toLocalDate().toString() }.getOrNull()
+                }
+            val depTime = riderTime(journey.departure, twelve, "Time not listed")
+            val timeWithDate = if (serviceDate != null && serviceDate != today) "$depTime ($serviceDate)" else depTime
             SavedItem(
                 title = "$lineCode · $destination",
-                subtitle = "${riderTime(journey.departure, LocalTwelveHourClock.current, "Time not listed")} · ${journey.calls.size} stops",
+                subtitle = "$timeWithDate · ${journey.calls.size} stops",
                 badge = friendlyModeLabel(journey.line, journey.mode.name),
                 onClick = { onOpenJourney(journey) },
                 onRemove = { onRemoveJourney(journey) },
@@ -2506,6 +2763,9 @@ fun TimetableScreen(
     onSave: () -> Unit,
     onBack: () -> Unit,
     isOffline: Boolean = false,
+    onLoadLater: () -> Unit = {},
+    onLoadEarlier: () -> Unit = {},
+    loadingMore: Boolean = false,
 ) {
     val context = LocalContext.current
     val sydneyZone = ZoneId.of("Australia/Sydney")
@@ -2514,6 +2774,13 @@ fun TimetableScreen(
     val activeDate = timetable?.date?.takeIf { it.isNotBlank() } ?: today
     val rows = timetable?.journeys.orEmpty()
     val canSave = timetable != null && rows.isNotEmpty() && !isLoading && error == null && !isOffline
+    val showEarlierOption = activeDate == today && timetable?.requestedTime != "00:00"
+    val now = rememberDepartureClock()
+    val displayRows = remember(rows, activeDate, today, timetable?.requestedTime, now) {
+        if (activeDate == today && timetable?.requestedTime != "00:00") {
+            rows.filter { (departureEpoch(it.expected ?: it.departure) ?: Long.MAX_VALUE) >= now - 60_000 }
+        } else rows
+    }
 
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -2604,17 +2871,27 @@ fun TimetableScreen(
         if (rows.isEmpty() && !isLoading && error == null) {
             item { EmptyNote("No services listed", "Choose another date or check back later.") }
         }
-        if (rows.isNotEmpty()) {
+        if (showEarlierOption && !isLoading) {
             item {
-                val now = rememberDepartureClock()
-    val focusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
-                val displayRows = remember(rows, activeDate, today, now) {
-                    if (activeDate == today) {
-                        val upcoming = rows.filter { (departureEpoch(it.expected ?: it.departure) ?: Long.MAX_VALUE) >= now - 60_000 }
-                        upcoming.ifEmpty { rows }
-                    } else rows
+                OutlinedButton(
+                    onClick = onLoadEarlier,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Show earlier today")
                 }
+            }
+        }
+        if (rows.isNotEmpty() && displayRows.isEmpty() && !isLoading) {
+            item {
+                EmptyNote(
+                    "No more departures scheduled today",
+                    if (showEarlierOption) "Tap \"Show earlier today\" above to view earlier services from midnight." else "Choose another date or check back later.",
+                )
+            }
+        }
+        if (displayRows.isNotEmpty()) {
+            item {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.surface,
@@ -2628,6 +2905,18 @@ fun TimetableScreen(
                             StationBoardRow(journey = journey, clock = now, onClick = { onOpenJourney(journey) })
                         }
                     }
+                }
+            }
+        }
+        if (timetable?.nextTime != null && !isOffline) {
+            item {
+                OutlinedButton(
+                    onClick = onLoadLater,
+                    enabled = !loadingMore && !isLoading,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text(if (loadingMore) "Loading later departures…" else "Load later departures")
                 }
             }
         }
@@ -2649,7 +2938,14 @@ fun AlertsScreen(
     onRefresh: () -> Unit,
     onBack: () -> Unit,
     error: String? = null,
+    savedTripAlertIds: Set<String> = emptySet(),
 ) {
+    val pinnedAlerts = remember(alerts, savedTripAlertIds) {
+        if (savedTripAlertIds.isEmpty()) emptyList() else alerts.filter { it.id in savedTripAlertIds }
+    }
+    val otherAlerts = remember(alerts, savedTripAlertIds) {
+        if (savedTripAlertIds.isEmpty()) alerts else alerts.filterNot { it.id in savedTripAlertIds }
+    }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -2690,64 +2986,101 @@ fun AlertsScreen(
         if (!isLoading && alerts.isEmpty() && error == null) {
             item { EmptyNote("You’re all clear", "No active service alerts right now.") }
         }
-        itemsIndexed(alerts, key = { index, alert -> "${alert.id}:$index" }) { _, alert ->
-            val accent = when {
-                alert.severity.contains("major", true) || alert.severity.contains("high", true) || alert.severity.contains("severe", true) -> SignalRed
-                alert.severity.contains("minor", true) || alert.severity.contains("warn", true) || alert.severity.contains("delay", true) -> SignalAmber
-                else -> Color(0xFF005AA3)
+        if (pinnedAlerts.isNotEmpty()) {
+            item {
+                Text(
+                    "For your saved trips",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SignalAmber,
+                    fontWeight = FontWeight.Bold,
+                )
             }
-            Surface(
+            itemsIndexed(pinnedAlerts, key = { index, alert -> "pinned:${alert.id}:$index" }) { _, alert ->
+                AlertItemCard(alert = alert, highlighted = true)
+            }
+            if (otherAlerts.isNotEmpty()) {
+                item {
+                    Text(
+                        "All other alerts",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SignalMuted,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            }
+        }
+        itemsIndexed(otherAlerts, key = { index, alert -> "${alert.id}:$index" }) { _, alert ->
+            AlertItemCard(alert = alert, highlighted = false)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AlertItemCard(alert: ServiceAlert, highlighted: Boolean) {
+    val accent = when {
+        alert.severity.contains("major", true) || alert.severity.contains("high", true) || alert.severity.contains("severe", true) -> SignalRed
+        alert.severity.contains("minor", true) || alert.severity.contains("warn", true) || alert.severity.contains("delay", true) -> SignalAmber
+        else -> Color(0xFF005AA3)
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (highlighted) SignalAmber.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .border(
+                width = if (highlighted) 1.5.dp else 1.dp,
+                color = if (highlighted) SignalAmber.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant,
                 shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .animateContentSize()
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp)),
+            ),
+    ) {
+        Row(Modifier.height(IntrinsicSize.Min)) {
+            Box(Modifier.width(4.dp).fillMaxHeight().background(accent))
+            Column(
+                Modifier
+                    .weight(1f)
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(Modifier.height(IntrinsicSize.Min)) {
-                    Box(Modifier.width(4.dp).fillMaxHeight().background(accent))
-                    Column(
-                        Modifier
-                            .weight(1f)
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                if (highlighted) {
+                    Tag("Saved trip")
+                }
+                if (alert.lines.isNotEmpty()) {
+                    val isRegional = alert.title.contains("XPT", ignoreCase = true) ||
+                        alert.title.contains("XPLORER", ignoreCase = true) ||
+                        alert.title.contains("TrainLink", ignoreCase = true) ||
+                        alert.title.contains("Regional", ignoreCase = true) ||
+                        alert.body.contains("XPT", ignoreCase = true) ||
+                        alert.body.contains("XPLORER", ignoreCase = true) ||
+                        alert.body.contains("TrainLink", ignoreCase = true)
+                    val isRailContext = isRegional ||
+                        alert.title.contains("train", ignoreCase = true) ||
+                        alert.title.contains("rail", ignoreCase = true)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (alert.lines.isNotEmpty()) {
-                            val isRegional = alert.title.contains("XPT", ignoreCase = true) ||
-                                alert.title.contains("XPLORER", ignoreCase = true) ||
-                                alert.title.contains("TrainLink", ignoreCase = true) ||
-                                alert.title.contains("Regional", ignoreCase = true) ||
-                                alert.body.contains("XPT", ignoreCase = true) ||
-                                alert.body.contains("XPLORER", ignoreCase = true) ||
-                                alert.body.contains("TrainLink", ignoreCase = true)
-                            val isRailContext = isRegional ||
-                                alert.title.contains("train", ignoreCase = true) ||
-                                alert.title.contains("rail", ignoreCase = true)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                alert.lines.take(6).forEach { line ->
-                                    val trimmedLine = line.trim()
-                                    val isRegionalNumber = isRegional || trimmedLine in REGIONAL_TRAIN_NUMBERS
-                                    val lineMode = if (isRailContext || isRegionalNumber) "train" else ""
-                                    val overrideColors = if (isRegionalNumber) Color(0xFFF6891F) to Color.Black else null
-                                    ModeBadge(trimmedLine, lineMode, overrideColors = overrideColors)
-                                }
-                            }
+                        alert.lines.take(6).forEach { line ->
+                            val trimmedLine = line.trim()
+                            val isRegionalNumber = isRegional || trimmedLine in REGIONAL_TRAIN_NUMBERS
+                            val lineMode = if (isRailContext || isRegionalNumber) "train" else ""
+                            val overrideColors = if (isRegionalNumber) Color(0xFFF6891F) to Color.Black else null
+                            ModeBadge(trimmedLine, lineMode, overrideColors = overrideColors)
                         }
-                        val cleanTitle = cleanRiderLabel(alert.title, "Service advisory")
-                        val cleanBody = cleanRiderLabel(alert.body)
-                        Text(cleanTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SignalInk)
-                        if (cleanBody.isNotBlank() && cleanBody != cleanTitle) {
-                            Text(cleanBody, style = MaterialTheme.typography.bodySmall, color = SignalMuted)
-                        }
-                        alert.updated?.let { raw ->
-                            val rel = relativeAlertTime(raw)
-                            if (rel != null) {
-                                Text("Updated $rel", style = MaterialTheme.typography.labelSmall, color = SignalMuted)
-                            }
-                        }
+                    }
+                }
+                val cleanTitle = cleanRiderLabel(alert.title, "Service advisory")
+                val cleanBody = cleanRiderLabel(alert.body)
+                Text(cleanTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SignalInk)
+                if (cleanBody.isNotBlank() && cleanBody != cleanTitle) {
+                    Text(cleanBody, style = MaterialTheme.typography.bodySmall, color = SignalMuted)
+                }
+                alert.updated?.let { raw ->
+                    val rel = relativeAlertTime(raw)
+                    if (rel != null) {
+                        Text("Updated $rel", style = MaterialTheme.typography.labelSmall, color = SignalMuted)
                     }
                 }
             }
@@ -2818,7 +3151,7 @@ fun SettingsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Journey alerts", fontWeight = FontWeight.Medium)
-                        Text("Show service updates for saved trips", color = SignalMuted, style = MaterialTheme.typography.bodySmall)
+                        Text("Show service alerts matching your saved trips and routes", color = SignalMuted, style = MaterialTheme.typography.bodySmall)
                     }
                     Switch(preferences.notifications, { onPreferencesChange(preferences.copy(notifications = it)) })
                 }
@@ -2962,12 +3295,13 @@ private fun StationInput(
 private fun NearbyHighlightCard(
     stop: Stop,
     isActiveStation: Boolean,
+    approximate: Boolean = false,
     onClick: () -> Unit,
 ) {
     val stopMode = stopGlyphMode(stop)
     val modeName = stopMode?.name?.lowercase().orEmpty()
     val (badgeBg, badgeFg) = officialLineColors("", modeName)
-    val distanceText = formatDistanceAway(stop.distanceMeters)
+    val distanceText = formatDistanceAway(stop.distanceMeters, approximate = approximate)
     val badgeTitle = closestBadgeLabel(stopMode)
     val cleanName = cleanRiderLabel(stop.name, "Nearest station")
 
@@ -3048,10 +3382,10 @@ private fun NearbyHighlightCard(
 }
 
 @Composable
-private fun SuggestionRow(stop: Stop, onClick: () -> Unit) {
+private fun SuggestionRow(stop: Stop, approximate: Boolean = false, onClick: () -> Unit) {
     val stopMode = stopGlyphMode(stop)
     val modeName = stopMode?.name?.lowercase().orEmpty()
-    val distanceText = formatDistanceAway(stop.distanceMeters)
+    val distanceText = formatDistanceAway(stop.distanceMeters, approximate = approximate)
     val subtitle = listOfNotNull(
         friendlyModeLabel("", modeName).takeIf { stopMode != null },
         distanceText,
@@ -3370,9 +3704,11 @@ private fun ErrorNote(text: String) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.errorContainer)
+            .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
             .padding(13.dp),
         color = MaterialTheme.colorScheme.onErrorContainer,
         style = MaterialTheme.typography.bodySmall,
+        fontWeight = FontWeight.Medium,
     )
 }
 

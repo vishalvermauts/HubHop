@@ -16,6 +16,7 @@ export type Call = {
   stop: Stop;
   time?: string;
   line?: string;
+  mode?: TransitMode;
   platform?: string;
   arrivalPlatform?: string;
   departurePlatform?: string;
@@ -26,6 +27,7 @@ export type MobileJourney = {
   id: string; line: string; destination: string; mode: TransitMode;
   calls: Call[]; platform?: string; status: string; departure?: string;
   expected?: string; serviceDate?: string; source?: string;
+  destinationStopId?: string;
   arrival?: string; durationMinutes?: number;
   fare?: number;
   isPeak?: boolean;
@@ -39,6 +41,9 @@ export type MobileJourney = {
     arrival?: string;
     platform?: string;
     arrivalPlatform?: string;
+    tripId?: string;
+    source?: string;
+    serviceDate?: string;
   }>;
 };
 export type OccupancyStatus =
@@ -172,10 +177,18 @@ interface TfnswAddInfoItem {
   };
 }
 
+interface TfnswSystemMessage {
+  type?: string;
+  module?: string;
+  code?: number | string;
+  text?: string;
+}
+
 interface TfnswApiResponse {
   locations?: TfnswLocation[];
   journeys?: TfnswTripJourney[];
   stopEvents?: TfnswStopEvent[];
+  systemMessages?: TfnswSystemMessage[];
   infos?: {
     current?: TfnswAddInfoItem[];
   };
@@ -187,8 +200,7 @@ interface FeedSnapshot {
 }
 
 const API = "https://api.transport.nsw.gov.au";
-const feeds = ["sydneytrains", "buses"] as const;
-type FeedName = (typeof feeds)[number];
+type FeedName = "sydneytrains" | "buses";
 
 type GtfsFeedSpec = {
   key: string;
@@ -215,7 +227,7 @@ const LIVE_WINDOW_MS = 3 * 60 * 60 * 1000;
 const PAST_DEPARTURE_GRACE_MS = 2 * 60 * 1000;
 const STALE_VEHICLE_MS = 30 * 60 * 1000;
 const STALE_ALERT_MS = 180 * 24 * 60 * 60 * 1000;
-const MAX_ALERTS = 50;
+const MAX_ALERTS = 100;
 
 const MODE_PRIORITY: TransitMode[] = ["train", "metro", "lightRail", "ferry", "bus"];
 
@@ -238,7 +250,7 @@ const TRAIN_ROUTE_PREFIXES: Record<string, string> = {
   SHL: "SHL",
 };
 
-const PRIORITY_ALERT_LINE_RE = /^(?:T[1-9]|M1|L[1-4]|F(?:[1-9]|10)|BMT|CCN|SCO)$/i;
+const PRIORITY_ALERT_LINE_RE = /^(?:T[1-9]|M\d+|L[1-4]|F(?:10|[1-9])|BMT|CCN|SCO|HUN|SHL|MFF|B1)$/i;
 const SEVERITY_RANK: Record<ServiceAlert["severity"], number> = {
   high: 0,
   medium: 1,
@@ -503,20 +515,57 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
   return 2 * earthRadiusKm * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function journeyDistanceKm(calls: Call[]): number {
-  const coords = calls
-    .map((c) => c.stop)
-    .filter(
-      (s): s is Stop & { lat: number; lon: number } =>
-        typeof s.lat === "number" && Number.isFinite(s.lat) &&
-        typeof s.lon === "number" && Number.isFinite(s.lon),
-    );
+export class StopNotFoundError extends Error {
+  readonly code = "stop_not_found";
+  constructor(message = "Stop could not be found.") {
+    super(message);
+    this.name = "StopNotFoundError";
+  }
+}
+
+function hasStopNotFoundSystemMessage(messages: TfnswSystemMessage[] | undefined): boolean {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  return messages.some((msg) => {
+    const type = String(msg?.type ?? "").toLowerCase();
+    if (type === "error") return true;
+    if (typeof msg?.code === "number" && msg.code < 0) return true;
+    if (typeof msg?.code === "string" && /^-\d+$/.test(msg.code.trim())) return true;
+    const text = String(msg?.text ?? "");
+    return /\b(?:not\s*found|invalid\s*(?:stop|origin|destination|location)|unknown\s*(?:stop|location)|no\s*location)\b/i.test(text);
+  });
+}
+
+function validLatLon(coord: unknown[] | undefined): [number, number] | null {
+  if (!Array.isArray(coord) || coord.length < 2) return null;
+  const rawLat = coord[0];
+  const rawLon = coord[1];
+  const hasLat = typeof rawLat === "number" || (typeof rawLat === "string" && rawLat.trim() !== "");
+  const hasLon = typeof rawLon === "number" || (typeof rawLon === "string" && rawLon.trim() !== "");
+  if (!hasLat || !hasLon) return null;
+  const lat = Number(rawLat);
+  const lon = Number(rawLon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  return [lat, lon];
+}
+
+function coordsDistanceKm(coords: Array<[number, number]>): number {
   if (coords.length < 2) return 15;
   let total = 0;
   for (let i = 1; i < coords.length; i++) {
-    total += haversineKm(coords[i - 1].lat, coords[i - 1].lon, coords[i].lat, coords[i].lon);
+    total += haversineKm(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1]);
   }
   return total > 0 ? total : 15;
+}
+
+function isAirportStop(loc: TfnswLocation | undefined): boolean {
+  if (!loc) return false;
+  const id = String(loc.id ?? "").trim();
+  const parentId = String(loc.parent?.id ?? "").trim();
+  if (id === "202010" || id === "202020" || parentId === "202010" || parentId === "202020") {
+    return true;
+  }
+  const text = `${loc.properties?.STOP_NAME_WITH_PLACE ?? ""} ${loc.properties?.STOP_NAME ?? ""} ${loc.disassembledName ?? ""} ${loc.name ?? ""}`;
+  return /\b(?:Domestic|International)\s+Airport\b/i.test(text);
 }
 
 function sydneyWallClockDate(date: Date): Date {
@@ -533,6 +582,23 @@ function sydneyWallClockDate(date: Date): Date {
   const v = (type: string) => Number(parts.find((x) => x.type === type)?.value ?? 0);
   const hour = v("hour") === 24 ? 0 : v("hour");
   return new Date(v("year"), v("month") - 1, v("day"), hour, v("minute"), v("second"));
+}
+
+function sourceForMode(mode: TransitMode | "walk" | "other", fallback?: "sydneytrains" | "buses"): string | undefined {
+  if (mode === "walk") return undefined;
+  if (mode === "bus") return "buses";
+  if (mode === "metro") return "metro";
+  if (mode === "ferry") return "ferries";
+  if (mode === "lightRail") return "lightrail";
+  if (mode === "train") return fallback ?? "sydneytrains";
+  return fallback;
+}
+
+function sydneyServiceDateFromIso(iso: string | undefined): string | undefined {
+  if (!iso) return undefined;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return undefined;
+  return nowSydneyParts(parsed).date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
 }
 
 export function normalizeTripJourney(
@@ -565,6 +631,7 @@ export function normalizeTripJourney(
     time: unknown,
     line: string,
     opts: {
+      mode?: TransitMode;
       platform?: string;
       arrivalPlatform?: string;
       departurePlatform?: string;
@@ -587,6 +654,7 @@ export function normalizeTripJourney(
         prev.platform = opts.departurePlatform;
       }
       if (opts.transferToLine) prev.transferToLine = opts.transferToLine;
+      if (!prev.mode && opts.mode) prev.mode = opts.mode;
       if (!prev.platform && opts.platform) prev.platform = opts.platform;
       if (!prev.time && t) prev.time = t;
       return;
@@ -595,6 +663,7 @@ export function normalizeTripJourney(
       stop,
       ...(t ? { time: t } : {}),
       line,
+      ...(opts.mode ? { mode: opts.mode } : {}),
       ...(opts.platform ? { platform: opts.platform } : {}),
       ...(opts.arrivalPlatform ? { arrivalPlatform: opts.arrivalPlatform } : {}),
       ...(opts.departurePlatform ? { departurePlatform: opts.departurePlatform } : {}),
@@ -603,9 +672,13 @@ export function normalizeTripJourney(
     });
   };
 
+  const legFallbackCoords: Array<Array<[number, number]>> = [];
   for (let i = 0; i < transit.length; i++) {
     const currentLeg = transit[i];
     const ct = currentLeg.transportation ?? {};
+    const legClass = classify(currentLeg);
+    const legMode: TransitMode | undefined =
+      legClass === "walk" || legClass === "other" ? undefined : legClass;
     const legLine =
       sanitizeRiderText(ct.number ?? ct.disassembledName ?? ct.name) ?? "Transit";
     const nextLeg = transit[i + 1];
@@ -621,11 +694,19 @@ export function normalizeTripJourney(
     const origPlat = boardingPlatform(currentLeg.origin);
     const destPlat = boardingPlatform(currentLeg.destination);
 
+    const fallbackPts: Array<[number, number]> = [];
+    const pushCoord = (coord: unknown[] | undefined) => {
+      const pt = validLatLon(coord);
+      if (pt) fallbackPts.push(pt);
+    };
+    pushCoord(currentLeg.origin?.coord);
+
     addCall(
       stopFrom(currentLeg.origin),
       currentLeg.origin?.departureTimeEstimated ?? currentLeg.origin?.departureTimePlanned,
       legLine,
       {
+        mode: legMode,
         platform: origPlat,
         departurePlatform: isInterchangeStart ? origPlat : undefined,
         isTransfer: isInterchangeStart,
@@ -633,18 +714,28 @@ export function normalizeTripJourney(
       },
     );
     for (const point of currentLeg.stopSequence ?? []) {
-      addCall(
-        stopFrom(point),
-        point.departureTimeEstimated ?? point.arrivalTimeEstimated ?? point.departureTimePlanned ?? point.arrivalTimePlanned,
-        legLine,
-        { platform: boardingPlatform(point) },
+      pushCoord(point.coord);
+      const stopSeqTime = cleanTime(
+        point.departureTimeEstimated ??
+          point.arrivalTimeEstimated ??
+          point.departureTimePlanned ??
+          point.arrivalTimePlanned,
       );
+      if (!stopSeqTime) continue;
+      addCall(stopFrom(point), stopSeqTime, legLine, {
+        mode: legMode,
+        platform: boardingPlatform(point),
+      });
     }
+    pushCoord(currentLeg.destination?.coord);
+    legFallbackCoords.push(fallbackPts);
+
     addCall(
       stopFrom(currentLeg.destination),
       currentLeg.destination?.arrivalTimeEstimated ?? currentLeg.destination?.arrivalTimePlanned,
       legLine,
       {
+        mode: legMode,
         platform: destPlat,
         arrivalPlatform: isInterchangeEnd ? destPlat : undefined,
         isTransfer: isInterchangeEnd,
@@ -670,26 +761,17 @@ export function normalizeTripJourney(
     : hasRealtimeSignal && isWithinLiveWindow(expected ?? departure)
       ? "Live"
       : "Scheduled";
-  const planned = first.departureTimePlanned ? new Date(first.departureTimePlanned) : null;
-  const serviceDate =
-    planned && !Number.isNaN(planned.getTime())
-      ? nowSydneyParts(planned).date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3")
-      : undefined;
+  const serviceDate = sydneyServiceDateFromIso(first.departureTimePlanned ?? departure);
   const resolvedSource: string =
-    source ??
-    (mode === "bus"
-      ? "buses"
-      : mode === "metro"
-        ? "metro"
-        : mode === "ferry"
-          ? "ferries"
-          : mode === "lightRail"
-            ? "lightrail"
-            : "sydneytrains");
+    sourceForMode(mode, source) ?? "sydneytrains";
   const rawPath: Array<[number, number]> = [];
-  for (const item of transit) {
-    if (!Array.isArray(item.coords)) continue;
-    for (const pt of item.coords) {
+  for (let i = 0; i < transit.length; i++) {
+    const item = transit[i];
+    const pts =
+      Array.isArray(item.coords) && item.coords.length > 0
+        ? item.coords
+        : (legFallbackCoords[i] ?? []);
+    for (const pt of pts) {
       if (!Array.isArray(pt) || pt.length < 2) continue;
       const lat = Number(pt[0]);
       const lon = Number(pt[1]);
@@ -709,18 +791,92 @@ export function normalizeTripJourney(
           return rawPath[i];
         });
   const lineLabel = sanitizeRiderText(t.number ?? t.name ?? t.disassembledName) ?? "Transit";
-  const rawTapOn = expected ?? departure ? new Date((expected ?? departure)!) : new Date();
-  const tapOnTime = sydneyWallClockDate(Number.isNaN(rawTapOn.getTime()) ? new Date() : rawTapOn);
-  const fareMode = mode === "metro" ? "train" : mode;
-  const opalFare = calculateOpalFare({
-    mode: fareMode,
-    distanceKm: journeyDistanceKm(mapCalls),
-    origin: mapCalls[0]?.stop.name ?? String(first.name ?? ""),
-    destination: mapCalls.at(-1)?.stop.name ?? destination,
-    tapOnTime,
-    cardType: "adult",
-    lineName: lineLabel,
-  });
+
+  // Opal fare calculation across consecutive transit leg groups of the same Opal fare mode
+  const hasUnpricedLeg = transit.some((item) => classify(item) === "other");
+  let computedFare: number | undefined;
+  let computedIsPeak: boolean | undefined;
+  if (!hasUnpricedLeg) {
+    type FareGroup = {
+      fareMode: "train" | "bus" | "lightRail" | "ferry";
+      legs: Array<{ leg: TfnswTripLeg; index: number }>;
+    };
+    const toFareMode = (m: TransitMode): "train" | "bus" | "lightRail" | "ferry" =>
+      m === "metro" ? "train" : m;
+    const fareGroups: FareGroup[] = [];
+    for (let i = 0; i < transit.length; i++) {
+      const item = transit[i];
+      const cls = classify(item) as TransitMode;
+      const fm = toFareMode(cls);
+      const prevGroup = fareGroups.at(-1);
+      if (prevGroup && prevGroup.fareMode === fm) {
+        prevGroup.legs.push({ leg: item, index: i });
+      } else {
+        fareGroups.push({ fareMode: fm, legs: [{ leg: item, index: i }] });
+      }
+    }
+
+    let accumulatedDailyFare = 0;
+    let totalFare = 0;
+    let anyPeak = false;
+    for (let k = 0; k < fareGroups.length; k++) {
+      const group = fareGroups[k];
+      const groupCoords: Array<[number, number]> = [];
+      for (const entry of group.legs) {
+        const pts = legFallbackCoords[entry.index] ?? [];
+        for (const pt of pts) {
+          const prev = groupCoords.at(-1);
+          if (prev && Math.abs(prev[0] - pt[0]) < 0.00001 && Math.abs(prev[1] - pt[1]) < 0.00001) continue;
+          groupCoords.push(pt);
+        }
+      }
+      const firstGroupLeg = group.legs[0].leg;
+      const lastGroupLeg = group.legs[group.legs.length - 1].leg;
+      const groupOrigin =
+        stopFrom(firstGroupLeg.origin)?.name ?? String(firstGroupLeg.origin?.name ?? "");
+      const groupDest =
+        stopFrom(lastGroupLeg.destination)?.name ??
+        sanitizeRiderText(lastGroupLeg.transportation?.destination?.name) ??
+        destination;
+      const groupTapOnIso =
+        cleanTime(firstGroupLeg.origin?.departureTimeEstimated) ??
+        cleanTime(firstGroupLeg.origin?.departureTimePlanned) ??
+        expected ??
+        departure;
+      const rawTapOn = groupTapOnIso ? new Date(groupTapOnIso) : new Date();
+      const tapOnTime = sydneyWallClockDate(Number.isNaN(rawTapOn.getTime()) ? new Date() : rawTapOn);
+      const groupLineNames = group.legs
+        .map(({ leg: gl }) =>
+          sanitizeRiderText(
+            gl.transportation?.number ?? gl.transportation?.name ?? gl.transportation?.disassembledName,
+          ) ?? "",
+        )
+        .filter(Boolean)
+        .join(" ");
+      const isAirportJourney =
+        group.fareMode === "train" &&
+        group.legs.some(({ leg: gl }) => isAirportStop(gl.origin) || isAirportStop(gl.destination));
+
+      const opalFare = calculateOpalFare({
+        mode: group.fareMode,
+        distanceKm: coordsDistanceKm(groupCoords),
+        origin: groupOrigin,
+        destination: groupDest,
+        tapOnTime,
+        cardType: "adult",
+        lineName: groupLineNames || lineLabel,
+        isAirportJourney,
+        transfer: k > 0 ? { isIntermodal: true, withinTimeWindow: true } : null,
+        accumulatedDailyFare,
+      });
+      accumulatedDailyFare += opalFare.chargeableFare;
+      totalFare += opalFare.totalFare;
+      if (opalFare.details.peakPeriod) anyPeak = true;
+    }
+    computedFare = Math.round(totalFare * 100) / 100;
+    computedIsPeak = anyPeak;
+  }
+
   const result: MobileJourney = {
     id: String(realtimeId ?? `${t.id ?? t.number ?? t.name ?? "service"}-${departure ?? "unknown"}`),
     line: lineLabel,
@@ -734,34 +890,61 @@ export function normalizeTripJourney(
     ...(Number.isFinite(Date.parse(departure ?? "")) && Number.isFinite(Date.parse(arrival ?? ""))
       ? { durationMinutes: Math.max(0, Math.round((Date.parse(arrival!) - Date.parse(departure!)) / 60_000)) }
       : {}),
-    fare: Math.round(opalFare.totalFare * 100) / 100,
-    isPeak: opalFare.details.peakPeriod,
+    ...(computedFare !== undefined ? { fare: computedFare } : {}),
+    ...(computedIsPeak !== undefined ? { isPeak: computedIsPeak } : {}),
     ...(path.length >= 2 ? { path } : {}),
-    legs: legs.map((item) => ({
-      mode: classify(item),
-      line:
-        sanitizeRiderText(
-          item.transportation?.number ?? item.transportation?.name ?? item.transportation?.disassembledName,
-        ) ?? String(classify(item)),
-      ...(item.origin?.name ? { from: sanitizeRiderText(item.origin.name) ?? String(item.origin.name) } : {}),
-      ...(item.destination?.name
-        ? { to: sanitizeRiderText(item.destination.name) ?? String(item.destination.name) }
-        : {}),
-      ...(cleanTime(item.origin?.departureTimeEstimated ?? item.origin?.departureTimePlanned)
-        ? { departure: cleanTime(item.origin?.departureTimeEstimated ?? item.origin?.departureTimePlanned) }
-        : {}),
-      ...(cleanTime(item.destination?.arrivalTimeEstimated ?? item.destination?.arrivalTimePlanned)
-        ? { arrival: cleanTime(item.destination?.arrivalTimeEstimated ?? item.destination?.arrivalTimePlanned) }
-        : {}),
-      ...(boardingPlatform(item.origin) ? { platform: boardingPlatform(item.origin) } : {}),
-      ...(boardingPlatform(item.destination) ? { arrivalPlatform: boardingPlatform(item.destination) } : {}),
-    })),
+    legs: legs.map((item) => {
+      const legClass = classify(item);
+      const legDep = cleanTime(item.origin?.departureTimeEstimated ?? item.origin?.departureTimePlanned);
+      const legPlannedDep = cleanTime(item.origin?.departureTimePlanned ?? legDep);
+      const legRtId = item.transportation?.properties?.RealtimeTripId;
+      const legTripId =
+        legClass === "walk"
+          ? undefined
+          : String(
+              legRtId ??
+                `${item.transportation?.id ?? item.transportation?.number ?? item.transportation?.name ?? "service"}-${legDep ?? "unknown"}`,
+            );
+      const legSource = sourceForMode(legClass, source);
+      const legServiceDate = legClass === "walk" ? undefined : sydneyServiceDateFromIso(legPlannedDep);
+      return {
+        mode: legClass,
+        line:
+          sanitizeRiderText(
+            item.transportation?.number ?? item.transportation?.name ?? item.transportation?.disassembledName,
+          ) ?? String(legClass),
+        ...(item.origin?.name ? { from: sanitizeRiderText(item.origin.name) ?? String(item.origin.name) } : {}),
+        ...(item.destination?.name
+          ? { to: sanitizeRiderText(item.destination.name) ?? String(item.destination.name) }
+          : {}),
+        ...(legDep ? { departure: legDep } : {}),
+        ...(cleanTime(item.destination?.arrivalTimeEstimated ?? item.destination?.arrivalTimePlanned)
+          ? { arrival: cleanTime(item.destination?.arrivalTimeEstimated ?? item.destination?.arrivalTimePlanned) }
+          : {}),
+        ...(boardingPlatform(item.origin) ? { platform: boardingPlatform(item.origin) } : {}),
+        ...(boardingPlatform(item.destination) ? { arrivalPlatform: boardingPlatform(item.destination) } : {}),
+        ...(legTripId ? { tripId: legTripId } : {}),
+        ...(legSource ? { source: legSource } : {}),
+        ...(legServiceDate ? { serviceDate: legServiceDate } : {}),
+      };
+    }),
     ...(serviceDate ? { serviceDate } : {}),
     source: resolvedSource,
   };
   const platform = boardingPlatform(first);
   if (platform) result.platform = platform;
   return result;
+}
+
+export function sydneyDateAndTimeFromIso(iso: string | undefined): { date: string; time: string } | null {
+  if (!iso) return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const p = nowSydneyParts(parsed);
+  return {
+    date: `${p.date.slice(0, 4)}-${p.date.slice(4, 6)}-${p.date.slice(6)}`,
+    time: `${p.time.slice(0, 2)}:${p.time.slice(2, 4)}`,
+  };
 }
 
 function nowSydneyParts(date: Date) {
@@ -795,14 +978,7 @@ export function asTfDate(value: string): string | null {
   return Number.isNaN(parsed.getTime()) ? null : nowSydneyParts(parsed).date;
 }
 
-export async function tripJourneys(from: string, to: string, date?: string, time?: string, arriveBy = false, count = 8, onlyMode?: TransitMode) {
-  const now = new Date();
-  const nowMs = now.getTime();
-  const when = time ? new Date(time) : now;
-  const part = Number.isNaN(when.getTime()) ? nowSydneyParts(now) : nowSydneyParts(when);
-  const dateParam = date ? asTfDate(date) : part.date;
-  if (!dateParam) throw new Error("invalid_date");
-  const timeParam = /^\d{2}:\d{2}$/.test(time ?? "") ? (time as string).replace(":", "") : part.time;
+function buildExcludedMotParams(onlyMode?: TransitMode): Record<string, string> {
   const allMotIds = ["1", "2", "4", "5", "7", "9", "11"];
   const allowedMotByMode: Record<TransitMode, string[]> = {
     train: ["1"],
@@ -821,6 +997,18 @@ export async function tripJourneys(from: string, to: string, date?: string, time
       if (!allowed.has(mot)) excludedMotParams[`exclMOT_${mot}`] = "1";
     }
   }
+  return excludedMotParams;
+}
+
+export async function tripJourneys(from: string, to: string, date?: string, time?: string, arriveBy = false, count = 8, onlyMode?: TransitMode) {
+  const now = new Date();
+  const nowMs = now.getTime();
+  const when = time ? new Date(time) : now;
+  const part = Number.isNaN(when.getTime()) ? nowSydneyParts(now) : nowSydneyParts(when);
+  const dateParam = date ? asTfDate(date) : part.date;
+  if (!dateParam) throw new Error("invalid_date");
+  const timeParam = /^\d{2}:\d{2}$/.test(time ?? "") ? (time as string).replace(":", "") : part.time;
+  const excludedMotParams = buildExcludedMotParams(onlyMode);
   const data = await tfnswJson("/v1/tp/trip", {
     outputFormat: "rapidJSON",
     coordOutputFormat: "EPSG:4326",
@@ -835,7 +1023,11 @@ export async function tripJourneys(from: string, to: string, date?: string, time
     itdDate: dateParam,
     itdTime: timeParam,
   });
-  const normalized = (data.journeys ?? [])
+  const rawJourneys = data.journeys ?? [];
+  if (rawJourneys.length === 0 && hasStopNotFoundSystemMessage(data.systemMessages)) {
+    throw new StopNotFoundError("Origin or destination stop could not be found.");
+  }
+  const normalized = rawJourneys
     .map((j) => normalizeTripJourney(j, undefined))
     .filter((j): j is MobileJourney => Boolean(j));
 
@@ -874,12 +1066,19 @@ export async function tripJourneys(from: string, to: string, date?: string, time
   });
 }
 
-export async function departuresAt(station: string, date?: string, time?: string, limit = 30) {
+export async function departuresAt(
+  station: string,
+  date?: string,
+  time?: string,
+  limit = 30,
+  onlyMode?: TransitMode,
+) {
   const now = new Date();
   const part = nowSydneyParts(now);
   const dateParam = date ? asTfDate(date) : part.date;
   if (!dateParam) throw new Error("invalid_date");
   const timeParam = /^\d{2}:\d{2}$/.test(time ?? "") ? (time as string).replace(":", "") : part.time;
+  const modeParams = onlyMode ? buildExcludedMotParams(onlyMode) : {};
   const data = await tfnswJson("/v1/tp/departure_mon", {
     outputFormat: "rapidJSON",
     coordOutputFormat: "EPSG:4326",
@@ -892,12 +1091,26 @@ export async function departuresAt(station: string, date?: string, time?: string
     itdTime: timeParam,
     limit: String(Math.max(1, Math.min(150, limit))),
     TfNSWDM: "true",
+    ...modeParams,
   });
-  const journeys = (data.stopEvents ?? [])
+  const rawStopEvents = data.stopEvents ?? [];
+  const rawLocations = data.locations ?? [];
+  if (
+    rawStopEvents.length === 0 &&
+    (rawLocations.length === 0 || hasStopNotFoundSystemMessage(data.systemMessages))
+  ) {
+    throw new StopNotFoundError("Stop could not be found.");
+  }
+  const journeys = rawStopEvents
     .map((event) => {
       const stop = stopFrom(event.location ?? event.stopLocation ?? { id: station, name: station });
       const dest =
         sanitizeRiderText(event.transportation?.destination?.name) ?? "Unknown destination";
+      const rawDestId = event.transportation?.destination?.id?.trim();
+      const destinationStopId =
+        rawDestId && !/^(?:suburbID|localityID|streetID|poiID):/i.test(rawDestId)
+          ? rawDestId
+          : undefined;
       const rtId =
         (event as { properties?: { RealtimeTripId?: string } }).properties?.RealtimeTripId ??
         event.transportation?.properties?.RealtimeTripId;
@@ -927,16 +1140,35 @@ export async function departuresAt(station: string, date?: string, time?: string
                 ...(event.platformName ? { platformName: event.platformName } : {}),
               },
             },
-            destination: { name: dest },
+            destination: {
+              ...(destinationStopId ? { id: destinationStopId } : {}),
+              name: dest,
+            },
             transportation: transportWithRt,
             realtimeStatus: event.realtimeStatus,
           },
         ],
       };
-      return normalizeTripJourney(row, undefined);
+      const normalized = normalizeTripJourney(row, undefined);
+      if (!normalized) return null;
+      return destinationStopId ? { ...normalized, destinationStopId } : normalized;
     })
     .filter((j): j is MobileJourney => Boolean(j));
-  return { station: stopFrom(data.locations?.[0]) ?? { id: station, name: station }, journeys };
+  const resolvedStation = stopFrom(rawLocations[0]) ?? { id: station, name: station };
+  const preservedStation: Stop =
+    /^\d+$/.test(station) && resolvedStation.id !== station
+      ? { ...resolvedStation, id: station }
+      : resolvedStation;
+  const lastRawEvent = rawStopEvents.at(-1);
+  const lastRawDeparture = cleanTime(
+    lastRawEvent?.departureTimePlanned ?? lastRawEvent?.departureTimeEstimated,
+  );
+  return {
+    station: preservedStation,
+    journeys,
+    rawStopEventCount: rawStopEvents.length,
+    lastRawDeparture,
+  };
 }
 
 function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -1083,16 +1315,40 @@ async function feedSnapshotByPath(key: string, version: "v1" | "v2", path: strin
   const active = pending.get(cacheKey);
   if (active) return active;
   const task = (async () => {
-    const url = new URL(`${API}/${version}/gtfs/${type}/${path}`);
-    const response = await upstream(url, 8000);
-    if (!response.ok) throw new Error(`upstream_${response.status}`);
-    const bytes = Buffer.from(await response.arrayBuffer());
-    const decoded = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(bytes);
-    const entities = decoded.entity ?? [];
-    const fetchedAt = Date.now();
-    const result: FeedSnapshot = { entities, fetchedAt };
-    vehicleCache.set(cacheKey, { value: result, expires: fetchedAt + 15_000 });
-    return result;
+    try {
+      const url = new URL(`${API}/${version}/gtfs/${type}/${path}`);
+      let response = await upstream(url, 4000);
+      if (!response.ok && key === "lightrail_iw" && version === "v1" && response.status === 404) {
+        const v2Url = new URL(`${API}/v2/gtfs/${type}/${path}`);
+        const v2Response = await upstream(v2Url, 4000);
+        if (v2Response.ok) {
+          response = v2Response;
+        } else {
+          console.warn(
+            `[gtfs] feed ${key} (${version}/gtfs/${type}/${path}) failed: ${response.status} (v2 fallback: ${v2Response.status})`,
+          );
+          throw new Error(`upstream_${v2Response.status}`);
+        }
+      } else if (!response.ok) {
+        console.warn(`[gtfs] feed ${key} (${version}/gtfs/${type}/${path}) failed: ${response.status}`);
+        throw new Error(`upstream_${response.status}`);
+      }
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const decoded = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(bytes);
+      const entities = decoded.entity ?? [];
+      const fetchedAt = Date.now();
+      const result: FeedSnapshot = { entities, fetchedAt };
+      vehicleCache.set(cacheKey, { value: result, expires: fetchedAt + 15_000 });
+      return result;
+    } catch (err) {
+      if (!(err instanceof Error && err.message.startsWith("upstream_"))) {
+        console.warn(
+          `[gtfs] feed ${key} (${version}/gtfs/${type}/${path}) error:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      throw err;
+    }
   })();
   pending.set(cacheKey, task);
   try {
@@ -1161,6 +1417,106 @@ export function deriveVehicleLocationLabel(stopId?: string): string | undefined 
     return `Near ${cleaned}`;
   }
   return undefined;
+}
+
+function spatialRoundRobin(items: MobileVehicle[], count: number): MobileVehicle[] {
+  if (items.length <= count) return items;
+  if (count <= 0) return [];
+  if (count === 1) return [items[0]];
+
+  const CELL_DEG = 0.04;
+  const cells = new Map<string, MobileVehicle[]>();
+  for (const v of items) {
+    const key = `${Math.floor(v.lat / CELL_DEG)}:${Math.floor(v.lon / CELL_DEG)}`;
+    const list = cells.get(key);
+    if (list) {
+      list.push(v);
+    } else {
+      cells.set(key, [v]);
+    }
+  }
+
+  const buckets = [...cells.values()];
+  const selected: MobileVehicle[] = [];
+  let round = 0;
+  while (selected.length < count) {
+    let addedInRound = false;
+    for (const bucket of buckets) {
+      if (round < bucket.length) {
+        selected.push(bucket[round]);
+        addedInRound = true;
+        if (selected.length >= count) break;
+      }
+    }
+    if (!addedInRound) break;
+    round++;
+  }
+  return selected;
+}
+
+function selectBalancedAllModeVehicles(scoped: MobileVehicle[], clampedLimit: number): MobileVehicle[] {
+  if (scoped.length <= clampedLimit) return scoped;
+  if (clampedLimit === 1) return [scoped[0]];
+
+  const byMode: Record<TransitMode, MobileVehicle[]> = {
+    train: [],
+    metro: [],
+    lightRail: [],
+    ferry: [],
+    bus: [],
+  };
+  for (const v of scoped) {
+    byMode[v.mode].push(v);
+  }
+
+  const targets: Record<TransitMode, number> = {
+    train: Math.floor(clampedLimit * 0.35),
+    metro: Math.floor(clampedLimit * 0.15),
+    lightRail: Math.floor(clampedLimit * 0.15),
+    ferry: Math.floor(clampedLimit * 0.15),
+    bus: 0,
+  };
+  if (clampedLimit >= 5) {
+    for (const m of ["train", "metro", "lightRail", "ferry"] as const) {
+      if (targets[m] === 0) targets[m] = 1;
+    }
+  }
+  targets.bus = Math.max(
+    0,
+    clampedLimit - (targets.train + targets.metro + targets.lightRail + targets.ferry),
+  );
+
+  const allocated: Record<TransitMode, number> = {
+    train: Math.min(byMode.train.length, targets.train),
+    metro: Math.min(byMode.metro.length, targets.metro),
+    lightRail: Math.min(byMode.lightRail.length, targets.lightRail),
+    ferry: Math.min(byMode.ferry.length, targets.ferry),
+    bus: Math.min(byMode.bus.length, targets.bus),
+  };
+
+  let remaining =
+    clampedLimit -
+    (allocated.train + allocated.metro + allocated.lightRail + allocated.ferry + allocated.bus);
+
+  const redistributionOrder: TransitMode[] = ["train", "bus", "metro", "lightRail", "ferry"];
+  for (const m of redistributionOrder) {
+    if (remaining <= 0) break;
+    const spare = byMode[m].length - allocated[m];
+    if (spare > 0) {
+      const add = Math.min(remaining, spare);
+      allocated[m] += add;
+      remaining -= add;
+    }
+  }
+
+  const selected: MobileVehicle[] = [];
+  for (const m of MODE_PRIORITY) {
+    const quota = allocated[m];
+    if (quota > 0) {
+      selected.push(...spatialRoundRobin(byMode[m], quota));
+    }
+  }
+  return selected.sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0));
 }
 
 export async function liveVehicles(
@@ -1266,8 +1622,14 @@ export async function liveVehicles(
   const rawLimit = options?.limit ?? 120;
   const clampedLimit = Math.max(1, Math.min(200, Math.trunc(rawLimit)));
 
+  const selectedVehicles = !mode
+    ? selectBalancedAllModeVehicles(scoped, clampedLimit)
+    : bbox
+      ? spatialRoundRobin(scoped, clampedLimit)
+      : scoped.slice(0, clampedLimit);
+
   return {
-    vehicles: scoped.slice(0, clampedLimit),
+    vehicles: selectedVehicles,
     totalInView: scoped.length,
     fetchedAt: nowMs,
     ...(errors.length ? { unavailableFeeds: errors } : {}),
@@ -1287,46 +1649,143 @@ export async function exactTripUpdates(feed: FeedName, tripIds: string[]) {
   return found;
 }
 
-export async function applyExactTripUpdates(journeys: MobileJourney[]) {
-  const feedGroups = new Map<FeedName, MobileJourney[]>();
-  for (const journey of journeys) {
-    if (journey.source !== "buses" && journey.source !== "sydneytrains" && journey.mode !== "bus" && journey.mode !== "train") {
-      continue;
-    }
-    const feed: FeedName = journey.source === "buses" || journey.mode === "bus" ? "buses" : "sydneytrains";
-    feedGroups.set(feed, [...(feedGroups.get(feed) ?? []), journey]);
+function resolveGtfsFeed(source?: string, mode?: string): FeedName | null {
+  if (source === "buses" || mode === "bus") return "buses";
+  if (source === "sydneytrains" || mode === "train") return "sydneytrains";
+  return null;
+}
+
+function isTripUpdateCancelled(update: GtfsRealtimeBindings.transit_realtime.ITripUpdate): boolean {
+  const rel = update.trip?.scheduleRelationship;
+  const relNum = typeof rel === "number" ? rel : Number.NaN;
+  if (relNum === 3 || relNum === 4 || relNum === 7) return true;
+  const relStr = String(rel ?? "").toUpperCase();
+  return (
+    relStr === "CANCELED" ||
+    relStr === "CANCELLED" ||
+    relStr === "DELETED" ||
+    relStr.includes("CANCEL")
+  );
+}
+
+function isStopTimeUpdateSkipped(
+  stu: GtfsRealtimeBindings.transit_realtime.TripUpdate.IStopTimeUpdate,
+): boolean {
+  const rel = stu.scheduleRelationship;
+  return rel === 1 || String(rel ?? "").toUpperCase() === "SKIPPED";
+}
+
+function parseGtfsStartDate(startDate?: string | null): string | undefined {
+  if (typeof startDate === "string" && /^\d{8}$/.test(startDate)) {
+    return `${startDate.slice(0, 4)}-${startDate.slice(4, 6)}-${startDate.slice(6)}`;
   }
+  return undefined;
+}
+
+export async function applyExactTripUpdates(journeys: MobileJourney[]) {
+  const feedTripIds = new Map<FeedName, Set<string>>();
+  const addTripRequest = (feed: FeedName | null, tripId?: string) => {
+    if (!feed || !tripId) return;
+    let set = feedTripIds.get(feed);
+    if (!set) {
+      set = new Set<string>();
+      feedTripIds.set(feed, set);
+    }
+    set.add(tripId);
+  };
+
+  for (const journey of journeys) {
+    addTripRequest(resolveGtfsFeed(journey.source, journey.mode), journey.id);
+    for (const leg of journey.legs ?? []) {
+      if (leg.mode === "walk") continue;
+      addTripRequest(resolveGtfsFeed(leg.source, leg.mode), leg.tripId);
+    }
+  }
+
   const outcomes = await Promise.allSettled(
-    [...feedGroups].map(async ([feed, group]) => ({
+    [...feedTripIds].map(async ([feed, ids]) => ({
       feed,
-      updates: await exactTripUpdates(feed, group.map((item) => item.id)),
+      updates: await exactTripUpdates(feed, [...ids]),
     })),
   );
   const byFeedAndId = new Map<string, GtfsRealtimeBindings.transit_realtime.ITripUpdate>();
   outcomes.forEach((result) => {
     if (result.status === "fulfilled") {
-      result.value.updates.forEach((update, id) => byFeedAndId.set(`${result.value.feed}\u0000${id}`, update));
+      result.value.updates.forEach((update, id) =>
+        byFeedAndId.set(`${result.value.feed}\u0000${id}`, update),
+      );
     }
   });
+
   return journeys.map((journey) => {
-    const feed = journey.source ?? (journey.mode === "bus" ? "buses" : "sydneytrains");
-    const update = byFeedAndId.get(`${feed}\u0000${journey.id}`);
-    if (!update) return journey;
-    const relationship = String(update.trip?.scheduleRelationship ?? "").toUpperCase();
-    const isCancelled = relationship.includes("CANCEL");
-    const next: MobileJourney = {
-      ...journey,
-      status: isCancelled
-        ? "Cancelled"
-        : isWithinLiveWindow(journey.expected ?? journey.departure)
-          ? "Live"
-          : journey.status,
-    };
-    if (isCancelled) return next;
-    const stopTimes = update.stopTimeUpdate ?? [];
-    next.calls = journey.calls.map((call) => {
+    const primaryFeed = resolveGtfsFeed(journey.source, journey.mode);
+    const primaryUpdate = primaryFeed
+      ? byFeedAndId.get(`${primaryFeed}\u0000${journey.id}`)
+      : undefined;
+
+    const legUpdatePairs = (journey.legs ?? []).map((leg) => {
+      const feed = leg.mode === "walk" ? null : resolveGtfsFeed(leg.source, leg.mode);
+      const update = feed && leg.tripId ? byFeedAndId.get(`${feed}\u0000${leg.tripId}`) : undefined;
+      return { leg, update };
+    });
+
+    const allMatchedUpdates: GtfsRealtimeBindings.transit_realtime.ITripUpdate[] = [
+      ...(primaryUpdate ? [primaryUpdate] : []),
+      ...legUpdatePairs.flatMap((p) => (p.update ? [p.update] : [])),
+    ];
+
+    const alreadyCancelled = journey.status === "Cancelled";
+    if (allMatchedUpdates.length === 0) {
+      return journey;
+    }
+
+    const anyCancelled =
+      alreadyCancelled || allMatchedUpdates.some((u) => isTripUpdateCancelled(u));
+
+    const updatedServiceDate =
+      parseGtfsStartDate(primaryUpdate?.trip?.startDate) ?? journey.serviceDate;
+
+    const updatedLegs = journey.legs?.map((leg, idx) => {
+      const matched = legUpdatePairs[idx]?.update;
+      const legStartDate = matched ? parseGtfsStartDate(matched.trip?.startDate) : undefined;
+      return legStartDate ? { ...leg, serviceDate: legStartDate } : leg;
+    });
+
+    if (anyCancelled) {
+      return {
+        ...journey,
+        status: "Cancelled",
+        ...(updatedServiceDate ? { serviceDate: updatedServiceDate } : {}),
+        ...(updatedLegs ? { legs: updatedLegs } : {}),
+      };
+    }
+
+    let boardingSkipped = false;
+    const updatedCalls: Call[] = [];
+    for (let idx = 0; idx < journey.calls.length; idx++) {
+      const call = journey.calls[idx];
+      const legMatch =
+        legUpdatePairs.find(
+          (p) => p.update && (!call.line || p.leg.line === call.line),
+        )?.update ?? primaryUpdate ?? allMatchedUpdates[0];
+
+      const stopTimes = [
+        ...(legMatch?.stopTimeUpdate ?? []),
+        ...allMatchedUpdates.flatMap((u) => (u === legMatch ? [] : (u.stopTimeUpdate ?? []))),
+      ];
       const exactStop = stopTimes.find((value) => value.stopId && value.stopId === call.stop.id);
-      if (!exactStop) return call;
+      if (!exactStop) {
+        updatedCalls.push(call);
+        continue;
+      }
+
+      if (isStopTimeUpdateSkipped(exactStop)) {
+        if (idx === 0) {
+          boardingSkipped = true;
+        }
+        continue;
+      }
+
       const event = exactStop.departure ?? exactStop.arrival;
       const stamp =
         typeof event?.time === "number"
@@ -1334,17 +1793,36 @@ export async function applyExactTripUpdates(journeys: MobileJourney[]) {
           : event?.time && typeof event.time === "object" && "toNumber" in event.time
             ? event.time.toNumber()
             : Number(event?.time);
-      if (Number.isFinite(stamp) && stamp > 0) return { ...call, time: new Date(stamp * 1000).toISOString() };
+      if (Number.isFinite(stamp) && stamp > 0) {
+        updatedCalls.push({ ...call, time: new Date(stamp * 1000).toISOString() });
+        continue;
+      }
       const delay = event?.delay;
       const planned = call.time ? Date.parse(call.time) : NaN;
       if (typeof delay === "number" && Number.isFinite(delay) && Number.isFinite(planned)) {
-        return { ...call, time: new Date(planned + delay * 1000).toISOString() };
+        updatedCalls.push({ ...call, time: new Date(planned + delay * 1000).toISOString() });
+        continue;
       }
-      return call;
-    });
-    next.expected = next.calls[0]?.time ?? journey.expected;
-    if (isWithinLiveWindow(next.expected ?? next.departure)) next.status = "Live";
-    return next;
+      updatedCalls.push(call);
+    }
+
+    const allSkipped = updatedCalls.length === 0;
+    const nextExpected = updatedCalls[0]?.time ?? journey.expected;
+    const nextStatus =
+      boardingSkipped || allSkipped
+        ? "Cancelled"
+        : isWithinLiveWindow(nextExpected ?? journey.departure)
+          ? "Live"
+          : journey.status;
+
+    return {
+      ...journey,
+      calls: updatedCalls,
+      status: nextStatus,
+      ...(nextExpected ? { expected: nextExpected } : {}),
+      ...(updatedServiceDate ? { serviceDate: updatedServiceDate } : {}),
+      ...(updatedLegs ? { legs: updatedLegs } : {}),
+    };
   });
 }
 
@@ -1400,8 +1878,26 @@ function extractAlertLines(info: TfnswAddInfoItem): string[] {
   return lines;
 }
 
+function canonicalAlertLineCode(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const leading = trimmed.match(/^(T[1-9]|M\d+|L[1-4]|F(?:10|[1-9])|BMT|CCN|SCO|HUN|SHL|MFF|B1)\b/i);
+  if (leading) return leading[1].toUpperCase();
+  if (/\bBlue\s+Mountains\b/i.test(trimmed)) return "BMT";
+  if (/\bCentral\s+Coast(?:\s*&\s*Newcastle)?\b/i.test(trimmed)) return "CCN";
+  if (/\bSouth\s+Coast\b/i.test(trimmed)) return "SCO";
+  if (/\bHunter\b/i.test(trimmed)) return "HUN";
+  if (/\bSouthern\s+Highlands\b/i.test(trimmed)) return "SHL";
+  if (/\bSydney\s+Metro\b/i.test(trimmed)) return "M1";
+  return null;
+}
+
 function alertPriorityTier(alert: ServiceAlert): number {
-  if (alert.lines.some((l) => PRIORITY_ALERT_LINE_RE.test(l))) return 0;
+  const hasPriorityLine = alert.lines.some((l) => {
+    const code = canonicalAlertLineCode(l);
+    return code !== null && PRIORITY_ALERT_LINE_RE.test(code);
+  });
+  if (hasPriorityLine) return 0;
   if (alert.severity === "high") return 1;
   return 2;
 }
@@ -1489,11 +1985,26 @@ export async function serviceAlerts(lineFilter?: string): Promise<ServiceAlert[]
   const trimmed = lineFilter?.trim();
   if (!trimmed) return alerts.slice(0, MAX_ALERTS);
   const target = trimmed.toUpperCase();
+  const targetCanonical = canonicalAlertLineCode(trimmed);
   return alerts
     .filter((alert) => {
-      if (alert.lines.some((l) => l.toUpperCase() === target)) return true;
+      if (
+        alert.lines.some(
+          (l) =>
+            l.toUpperCase() === target ||
+            (targetCanonical !== null && canonicalAlertLineCode(l) === targetCanonical),
+        )
+      ) {
+        return true;
+      }
       const text = `${alert.title} ${alert.subtitle ?? ""}`.toUpperCase();
-      return new RegExp(`\\b${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text);
+      if (new RegExp(`\\b${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text)) {
+        return true;
+      }
+      if (targetCanonical && targetCanonical !== target) {
+        return new RegExp(`\\b${targetCanonical.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text);
+      }
+      return false;
     })
     .slice(0, MAX_ALERTS);
 }

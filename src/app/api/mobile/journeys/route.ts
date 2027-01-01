@@ -1,4 +1,4 @@
-import { apiKey, applyExactTripUpdates, errorResponse, tripJourneys, type TransitMode } from "../shared";
+import { apiKey, applyExactTripUpdates, errorResponse, StopNotFoundError, tripJourneys, type TransitMode } from "../shared";
 
 export const dynamic = "force-dynamic";
 
@@ -29,6 +29,7 @@ export async function GET(request: Request) {
       clearTimeout(timeout);
     }
   } catch (error) {
+    if (error instanceof StopNotFoundError) return errorResponse("stop_not_found", error.message, 404);
     const message = error instanceof Error ? error.message : "upstream_error";
     if (message === "invalid_date") return errorResponse("invalid_date", "Date must be a valid ISO date or timestamp.", 400);
     return errorResponse("journeys_unavailable", "Could not plan this journey with Transport for NSW.", 503);

@@ -22,10 +22,29 @@ private const val ACTIVE_LOCATION_TIMEOUT_MS = 7_500L
 private const val GPS_PREFERENCE_GRACE_MS = 1_200L
 private const val OVERALL_LOCATION_TIMEOUT_MS = 10_000L
 private const val MAX_ACTIVE_FIX_AGE_MS = 3_000L
+internal const val FAST_CACHE_MAX_AGE_MS = 45_000L
+internal const val FAST_CACHE_MAX_ACCURACY_METERS = 100f
+internal const val FALLBACK_CACHE_MAX_AGE_MS = 5 * 60_000L
+internal const val APPROXIMATE_ACCURACY_THRESHOLD_METERS = 300f
+private const val FUSED_PROVIDER_NAME = "fused"
+
+data class NearbyLocationResult(
+    val lat: Double,
+    val lon: Double,
+    val accuracyMeters: Float,
+    val ageMs: Long,
+    val isApproximate: Boolean,
+)
 
 /** Gets a foreground, one-shot location fix. The caller must request location permission first. */
+suspend fun nearbyLocation(context: Context): Pair<Double, Double> {
+    val result = nearbyLocationResult(context)
+    return result.lat to result.lon
+}
+
+/** Gets a foreground, one-shot location fix along with accuracy, age, and coarse/approximate metadata. */
 @Suppress("MissingPermission")
-suspend fun nearbyLocation(context: Context): Pair<Double, Double> = withTimeout(OVERALL_LOCATION_TIMEOUT_MS) {
+suspend fun nearbyLocationResult(context: Context): NearbyLocationResult = withTimeout(OVERALL_LOCATION_TIMEOUT_MS) {
     val appContext = context.applicationContext
     val hasFine = appContext.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
     val hasCoarse = appContext.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -49,26 +68,53 @@ suspend fun nearbyLocation(context: Context): Pair<Double, Double> = withTimeout
         .mapNotNull { provider -> runCatching { manager.getLastKnownLocation(provider) }.getOrNull() }
         .map { LocationFix(it.provider ?: "", it.latitude, it.longitude, it.time, it.accuracy) }
         .sortedWith(cachedLocationComparator())
-    val freshCached = cached.firstOrNull { nowMs - it.timeMs <= 10 * 60_000L && it.accuracyMeters <= 150f }
+    val freshCached = cached.firstOrNull { isFastPathCachedFix(it, nowMs) }
     if (freshCached != null) {
-        return@withTimeout freshCached.lat to freshCached.lon
+        return@withTimeout toNearbyLocationResult(
+            lat = freshCached.lat,
+            lon = freshCached.lon,
+            accuracyMeters = freshCached.accuracyMeters,
+            timeMs = freshCached.timeMs,
+            nowMs = nowMs,
+            hasFine = hasFine,
+        )
     }
 
-    val enabledProviders = activeCandidates.filter { provider ->
+    val enabledProviders = activeCandidates.filterTo(linkedSetOf()) { provider ->
         runCatching { manager.isProviderEnabled(provider) }.getOrDefault(false)
     }
+    val providersToQuery = selectActiveProviders(
+        enabledProviders = enabledProviders,
+        sdkInt = Build.VERSION.SDK_INT,
+        hasFine = hasFine,
+    )
 
-    val activeFix = if (enabledProviders.isNotEmpty()) {
-        acquireActiveFix(manager, enabledProviders, preferGps = hasFine)
+    val activeFix = if (providersToQuery.isNotEmpty()) {
+        acquireActiveFix(manager, providersToQuery, preferGps = hasFine)
     } else null
 
+    val completedAtMs = System.currentTimeMillis()
     if (activeFix != null) {
-        return@withTimeout activeFix.latitude to activeFix.longitude
+        return@withTimeout toNearbyLocationResult(
+            lat = activeFix.latitude,
+            lon = activeFix.longitude,
+            accuracyMeters = activeFix.accuracy,
+            timeMs = activeFix.time.takeIf { it > 0L } ?: completedAtMs,
+            nowMs = completedAtMs,
+            hasFine = hasFine,
+        )
     }
 
-    val fallback = cached.firstOrNull()
+    val fallback = cached.firstOrNull { isFallbackCachedFixAllowed(it, completedAtMs) }
     if (fallback != null) {
-        return@withTimeout fallback.lat to fallback.lon
+        return@withTimeout toNearbyLocationResult(
+            lat = fallback.lat,
+            lon = fallback.lon,
+            accuracyMeters = fallback.accuracyMeters,
+            timeMs = fallback.timeMs,
+            nowMs = completedAtMs,
+            hasFine = hasFine,
+        )
     }
 
     if (enabledProviders.isEmpty()) {
@@ -85,6 +131,50 @@ internal data class LocationFix(
     val timeMs: Long,
     val accuracyMeters: Float,
 )
+
+internal fun selectActiveProviders(
+    enabledProviders: Set<String>,
+    sdkInt: Int,
+    hasFine: Boolean,
+): List<String> = buildList {
+    if (hasFine && LocationManager.GPS_PROVIDER in enabledProviders) {
+        add(LocationManager.GPS_PROVIDER)
+    }
+    if (sdkInt >= Build.VERSION_CODES.S && FUSED_PROVIDER_NAME in enabledProviders) {
+        add(FUSED_PROVIDER_NAME)
+    }
+    if (FUSED_PROVIDER_NAME !in this && LocationManager.NETWORK_PROVIDER in enabledProviders) {
+        add(LocationManager.NETWORK_PROVIDER)
+    }
+}
+
+internal fun isFastPathCachedFix(fix: LocationFix, nowMs: Long): Boolean {
+    val ageMs = (nowMs - fix.timeMs).coerceAtLeast(0L)
+    return ageMs <= FAST_CACHE_MAX_AGE_MS && fix.accuracyMeters <= FAST_CACHE_MAX_ACCURACY_METERS
+}
+
+internal fun isFallbackCachedFixAllowed(fix: LocationFix, nowMs: Long): Boolean {
+    val ageMs = (nowMs - fix.timeMs).coerceAtLeast(0L)
+    return ageMs <= FALLBACK_CACHE_MAX_AGE_MS
+}
+
+internal fun toNearbyLocationResult(
+    lat: Double,
+    lon: Double,
+    accuracyMeters: Float,
+    timeMs: Long,
+    nowMs: Long,
+    hasFine: Boolean,
+): NearbyLocationResult {
+    val ageMs = (nowMs - timeMs).coerceAtLeast(0L)
+    return NearbyLocationResult(
+        lat = lat,
+        lon = lon,
+        accuracyMeters = accuracyMeters,
+        ageMs = ageMs,
+        isApproximate = !hasFine || accuracyMeters > APPROXIMATE_ACCURACY_THRESHOLD_METERS,
+    )
+}
 
 internal fun cachedLocationComparator(): Comparator<LocationFix> =
     compareByDescending<LocationFix> { it.timeMs }.thenBy { it.accuracyMeters }
@@ -104,22 +194,14 @@ internal fun isFreshElapsedFix(
 @Suppress("MissingPermission")
 private suspend fun acquireActiveFix(
     manager: LocationManager,
-    enabledProviders: List<String>,
+    providersToQuery: List<String>,
     preferGps: Boolean,
 ): Location? = withTimeoutOrNull(ACTIVE_LOCATION_TIMEOUT_MS) {
     coroutineScope {
-        val gpsEnabled = preferGps && LocationManager.GPS_PROVIDER in enabledProviders
-        val primaryProviders = buildList {
-            if (gpsEnabled) add(LocationManager.GPS_PROVIDER)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && LocationManager.FUSED_PROVIDER in enabledProviders) {
-                add(LocationManager.FUSED_PROVIDER)
-            }
-            if (isEmpty() && LocationManager.NETWORK_PROVIDER in enabledProviders) add(LocationManager.NETWORK_PROVIDER)
-        }
-        val jobs = primaryProviders.associateWith { provider ->
+        val jobs = providersToQuery.associateWith { provider ->
             async { requestFreshUpdate(manager, provider) }
         }
-        val gpsJob = jobs[LocationManager.GPS_PROVIDER]
+        val gpsJob = if (preferGps) jobs[LocationManager.GPS_PROVIDER] else null
         val otherJobs = jobs.filterKeys { it != LocationManager.GPS_PROVIDER }.values.toList()
 
         if (gpsJob != null && otherJobs.isNotEmpty()) {

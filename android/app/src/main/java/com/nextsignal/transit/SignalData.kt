@@ -4,16 +4,27 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import androidx.core.content.edit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.URL
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.roundToInt
 
 enum class VehicleMode { TRAIN, METRO, LIGHT_RAIL, FERRY, BUS }
 
@@ -47,7 +58,11 @@ data class JourneyLeg(
     val to: String? = null,
     val departure: String? = null,
     val arrival: String? = null,
+    val platform: String? = null,
     val arrivalPlatform: String? = null,
+    val tripId: String? = null,
+    val source: String? = null,
+    val serviceDate: String? = null,
 )
 
 data class Journey(
@@ -69,6 +84,7 @@ data class Journey(
     val fare: Double? = null,
     val isPeak: Boolean? = null,
     val path: List<Pair<Double, Double>> = emptyList(),
+    val destinationStopId: String? = null,
 )
 
 data class SavedCommute(
@@ -111,16 +127,302 @@ data class Timetable(
     val journeys: List<Journey>,
     val savedAt: Long? = null,
     val completeness: String? = null,
+    val requestedStationId: String? = null,
+    val requestedTime: String? = null,
+    val nextTime: String? = null,
 )
 
-data class VehicleSnapshot(val vehicles: List<Vehicle>, val fetchedAt: Long? = null)
+data class VehicleSnapshot(
+    val vehicles: List<Vehicle>,
+    val fetchedAt: Long? = null,
+    val unavailableFeeds: List<String> = emptyList(),
+    val isStaleCache: Boolean = false,
+    val cacheError: String? = null,
+)
+
+data class CachedDepartures(
+    val journeys: List<Journey>,
+    val fetchedAt: Long,
+)
 
 data class SignalPreferences(val theme: String = "Light", val timeFormat: String = "24-hour", val notifications: Boolean = false)
 
 sealed class SignalException(message: String, cause: Throwable? = null) : IOException(message, cause) {
+    val userMessage: String
+        get() {
+            val msg = message?.trim().orEmpty()
+            val rootCause = cause
+            return when {
+                this is Http && statusCode in 500..599 ->
+                    "Live transport data is temporarily unavailable. Please try again in a moment."
+                rootCause is SocketTimeoutException ||
+                    msg.contains("SocketTimeoutException", ignoreCase = true) ||
+                    msg.contains("timed out", ignoreCase = true) ||
+                    msg.contains("timeout", ignoreCase = true) ->
+                    "The server took too long to respond. Tap Retry to try again."
+                rootCause is ConnectException ||
+                    rootCause is UnknownHostException ||
+                    msg.contains("ConnectException", ignoreCase = true) ||
+                    msg.contains("UnknownHostException", ignoreCase = true) ||
+                    msg.contains("Could not connect to the Next Signal server", ignoreCase = true) ||
+                    msg.contains("Failed to connect", ignoreCase = true) ||
+                    msg.contains("Unable to resolve host", ignoreCase = true) ->
+                    "Can't reach Next Signal right now. Check your internet connection and try again."
+                msg.isNotBlank() -> msg
+                else -> "Could not load current transport data"
+            }
+        }
+
     class Http(val statusCode: Int, message: String) : SignalException(message)
     class Connection(message: String, cause: Throwable? = null) : SignalException(message, cause)
     class InvalidResponse(message: String, cause: Throwable? = null) : SignalException(message, cause)
+}
+
+fun journeyFavoriteKey(journey: Journey): String {
+    val legSignature = journey.legs
+        .filter { !it.mode.equals("walk", ignoreCase = true) }
+        .joinToString(">") { "${it.mode}:${it.line}:${it.from.orEmpty()}-${it.to.orEmpty()}" }
+    val baseId = journey.id.ifBlank { "${journey.line}|${journey.destination}" }
+    return listOf(
+        baseId,
+        journey.departure.orEmpty(),
+        journey.arrival.orEmpty(),
+        legSignature,
+    ).joinToString("|")
+}
+
+internal fun dedupeCommutes(commutes: List<SavedCommute>): List<SavedCommute> {
+    val seenIds = HashSet<String>()
+    val seenPairs = HashSet<Pair<String, String>>()
+    return buildList {
+        for (commute in commutes) {
+            val pair = commute.origin.id to commute.destination.id
+            if (seenIds.add(commute.id) && seenPairs.add(pair)) {
+                add(commute)
+            }
+        }
+    }
+}
+
+internal fun resolveOnboarded(
+    hasOnboardedKey: Boolean,
+    storedValue: Boolean,
+    hasExistingUserData: Boolean,
+): Boolean = when {
+    hasOnboardedKey -> storedValue
+    hasExistingUserData -> true
+    else -> false
+}
+
+internal fun legacyCacheKeysToRemove(keys: Set<String>): List<String> =
+    keys.filter { it.startsWith("departures:") || it.startsWith("last_vehicle_snapshot:") }
+
+internal fun filterUpcomingDepartures(
+    journeys: List<Journey>,
+    nowMs: Long = System.currentTimeMillis(),
+): List<Journey> = journeys.filter { journey ->
+    val epoch = departureEpoch(journey.expected ?: journey.departure)
+    epoch == null || epoch >= nowMs - 60_000L
+}
+
+internal class DeparturesFileCache(
+    private val dir: File,
+    private val maxStations: Int = SignalRepository.MAX_CACHED_DEPARTURE_STATIONS,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private var lastTouchedMs = 0L
+
+    @Synchronized
+    private fun nextTouchTime(now: Long): Long {
+        lastTouchedMs = maxOf(now, lastTouchedMs + 1L)
+        return lastTouchedMs
+    }
+
+    @Synchronized
+    fun put(station: String, journeys: List<Journey>, fetchedAt: Long = clock()) {
+        if (station.isBlank()) return
+        if (!dir.exists()) dir.mkdirs()
+        val file = stationFile(station)
+        val payload = JSONObject()
+            .put("station", station.trim())
+            .put("fetchedAt", fetchedAt)
+            .put("journeys", encodeArray(journeys.map(::encodeJourneyJson)))
+            .toString()
+        file.writeText(payload, StandardCharsets.UTF_8)
+        file.setLastModified(nextTouchTime(clock()))
+        evictIfNeeded()
+    }
+
+    @Synchronized
+    fun get(
+        station: String,
+        maxAgeMs: Long = SignalRepository.DEFAULT_DEPARTURES_CACHE_MAX_AGE_MS,
+        nowMs: Long = clock(),
+    ): CachedDepartures? {
+        if (station.isBlank()) return null
+        val file = stationFile(station)
+        if (!file.exists()) return null
+        val parsed = try {
+            JSONObject(file.readText(StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            runCatching { file.delete() }
+            return null
+        }
+        val fetchedAt = parsed.optLongOrNull("fetchedAt") ?: run {
+            runCatching { file.delete() }
+            return null
+        }
+        if (nowMs - fetchedAt > maxAgeMs || fetchedAt > nowMs + 60_000L) {
+            runCatching { file.delete() }
+            return null
+        }
+        file.setLastModified(nextTouchTime(nowMs))
+        val journeys = (parsed.optJSONArray("journeys") ?: JSONArray())
+            .objects()
+            .mapNotNull(::parseJourneyJson)
+        return CachedDepartures(journeys = journeys, fetchedAt = fetchedAt)
+    }
+
+    @Synchronized
+    fun fileCount(): Int = dir.listFiles { file -> file.isFile && file.name.endsWith(".json") }?.size ?: 0
+
+    private fun evictIfNeeded() {
+        val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".json") } ?: return
+        if (files.size <= maxStations) return
+        val sorted = files.sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
+        val toDelete = files.size - maxStations
+        for (i in 0 until toDelete) {
+            runCatching { sorted[i].delete() }
+        }
+    }
+
+    private fun stationFile(station: String): File {
+        val normalized = station.trim().lowercase()
+        val safePrefix = normalized.replace(Regex("[^a-z0-9_-]"), "_").take(40).ifBlank { "stop" }
+        val hash = Integer.toHexString(normalized.hashCode())
+        return File(dir, "${safePrefix}_${hash}.json")
+    }
+}
+
+internal class BoundedVehicleCache(
+    private val maxEntries: Int = SignalRepository.MAX_VEHICLE_CACHE_ENTRIES,
+    private val maxStaleAgeMs: Long = SignalRepository.MAX_VEHICLE_CACHE_AGE_MS,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private data class Entry(
+        val mode: VehicleMode?,
+        val tripId: String?,
+        val minLat: Double?,
+        val maxLat: Double?,
+        val minLon: Double?,
+        val maxLon: Double?,
+        val snapshot: VehicleSnapshot,
+        val cachedAtMs: Long,
+    )
+
+    private val entries = object : LinkedHashMap<String, Entry>(maxEntries, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean =
+            size > maxEntries
+    }
+
+    @Synchronized
+    fun put(
+        mode: VehicleMode?,
+        tripId: String?,
+        minLat: Double?,
+        maxLat: Double?,
+        minLon: Double?,
+        maxLon: Double?,
+        snapshot: VehicleSnapshot,
+    ) {
+        val key = cacheKey(mode, tripId, minLat, maxLat, minLon, maxLon)
+        entries[key] = Entry(
+            mode = mode,
+            tripId = tripId,
+            minLat = minLat,
+            maxLat = maxLat,
+            minLon = minLon,
+            maxLon = maxLon,
+            snapshot = snapshot,
+            cachedAtMs = clock(),
+        )
+    }
+
+    @Synchronized
+    fun get(
+        mode: VehicleMode?,
+        tripId: String?,
+        minLat: Double?,
+        maxLat: Double?,
+        minLon: Double?,
+        maxLon: Double?,
+    ): VehicleSnapshot? {
+        val now = clock()
+        val exactKey = cacheKey(mode, tripId, minLat, maxLat, minLon, maxLon)
+        val candidateEntry = entries[exactKey] ?: run {
+            if (tripId == null && minLat != null && maxLat != null && minLon != null && maxLon != null) {
+                entries.entries.reversed().firstOrNull { (_, entry) ->
+                    entry.mode == mode &&
+                        entry.tripId == null &&
+                        bboxOverlaps(entry, minLat, maxLat, minLon, maxLon) &&
+                        !isExpired(entry, now)
+                }?.value
+            } else null
+        } ?: return null
+
+        if (isExpired(candidateEntry, now)) {
+            entries.remove(exactKey)
+            return null
+        }
+        if (tripId == null && minLat != null && maxLat != null && minLon != null && maxLon != null) {
+            if (!bboxOverlaps(candidateEntry, minLat, maxLat, minLon, maxLon)) {
+                return null
+            }
+        }
+        return candidateEntry.snapshot
+    }
+
+    @Synchronized
+    fun size(): Int = entries.size
+
+    private fun isExpired(entry: Entry, now: Long): Boolean {
+        val refTime = entry.snapshot.fetchedAt ?: entry.cachedAtMs
+        return now - refTime > maxStaleAgeMs
+    }
+
+    private fun bboxOverlaps(
+        entry: Entry,
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+    ): Boolean {
+        val eMinLat = entry.minLat ?: return true
+        val eMaxLat = entry.maxLat ?: return true
+        val eMinLon = entry.minLon ?: return true
+        val eMaxLon = entry.maxLon ?: return true
+        return eMaxLat >= minLat && eMinLat <= maxLat && eMaxLon >= minLon && eMinLon <= maxLon
+    }
+
+    private fun cacheKey(
+        mode: VehicleMode?,
+        tripId: String?,
+        minLat: Double?,
+        maxLat: Double?,
+        minLon: Double?,
+        maxLon: Double?,
+    ): String {
+        val modePart = mode?.name.orEmpty()
+        val tripPart = tripId.orEmpty()
+        if (tripId == null && minLat != null && maxLat != null && minLon != null && maxLon != null) {
+            val qMinLat = (minLat * 20.0).roundToInt()
+            val qMaxLat = (maxLat * 20.0).roundToInt()
+            val qMinLon = (minLon * 20.0).roundToInt()
+            val qMaxLon = (maxLon * 20.0).roundToInt()
+            return "$modePart:$tripPart:$qMinLat:$qMaxLat:$qMinLon:$qMaxLon"
+        }
+        return "$modePart:$tripPart:all"
+    }
 }
 
 /** One client for the Next Signal backend and durable, on-device rider data. */
@@ -131,11 +433,23 @@ class SignalRepository(
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val rootUrl = baseUrl.trim().trimEnd('/')
+    private val departuresCache = DeparturesFileCache(File(appContext.cacheDir, "departures_cache"))
+    private val vehicleCache = BoundedVehicleCache()
     val isDemo: Boolean get() = rootUrl.isBlank()
 
     init {
         require(rootUrl.isEmpty() || isAllowedBaseUrl(rootUrl, BuildConfig.DEBUG)) {
             "SignalRepository requires an HTTPS base URL (or debug localhost)."
+        }
+        cleanupLegacyCachePrefs()
+    }
+
+    private fun cleanupLegacyCachePrefs() {
+        if (prefs.getBoolean(KEY_LEGACY_CACHE_CLEANED, false)) return
+        val toRemove = legacyCacheKeysToRemove(prefs.all.keys)
+        prefs.edit {
+            toRemove.forEach(::remove)
+            putBoolean(KEY_LEGACY_CACHE_CLEANED, true)
         }
     }
 
@@ -163,11 +477,13 @@ class SignalRepository(
         prefs.edit { putString(KEY_WORK_STATION, encodeStop(stop).toString()) }
     }
 
-    fun savedCommutes(): List<SavedCommute> = parseArray(prefs.getString(KEY_SAVED_COMMUTES, null)) { parseCommute(it) }
+    fun savedCommutes(): List<SavedCommute> =
+        dedupeCommutes(parseArray(prefs.getString(KEY_SAVED_COMMUTES, null)) { parseCommute(it) })
 
     fun saveCommute(commute: SavedCommute) {
         val existing = savedCommutes().filterNot {
-            it.origin.id == commute.origin.id && it.destination.id == commute.destination.id
+            it.id == commute.id ||
+                (it.origin.id == commute.origin.id && it.destination.id == commute.destination.id)
         }
         val updated = (listOf(commute) + existing).take(MAX_SAVED_COMMUTES)
         prefs.edit { putString(KEY_SAVED_COMMUTES, encodeArray(updated.map(::encodeCommute)).toString()) }
@@ -178,7 +494,22 @@ class SignalRepository(
         prefs.edit { putString(KEY_SAVED_COMMUTES, encodeArray(updated.map(::encodeCommute)).toString()) }
     }
 
-    fun isOnboarded(): Boolean = prefs.getBoolean(KEY_ONBOARDED, true)
+    fun isOnboarded(): Boolean {
+        val hasKey = prefs.contains(KEY_ONBOARDED)
+        val storedValue = if (hasKey) prefs.getBoolean(KEY_ONBOARDED, false) else false
+        val hasExistingUserData = listOf(
+            "last_station",
+            KEY_HOME_STATION,
+            KEY_SAVED_COMMUTES,
+            KEY_FAVORITES,
+            KEY_TIMETABLES,
+        ).any { prefs.contains(it) }
+        val resolved = resolveOnboarded(hasKey, storedValue, hasExistingUserData)
+        if (!hasKey && resolved) {
+            prefs.edit { putBoolean(KEY_ONBOARDED, true) }
+        }
+        return resolved
+    }
 
     fun setOnboarded(value: Boolean) {
         prefs.edit { putBoolean(KEY_ONBOARDED, value) }
@@ -187,36 +518,66 @@ class SignalRepository(
     suspend fun nearbyStops(lat: Double, lon: Double): List<Stop> {
         if (isDemo) return emptyList()
         val response = getJson("/api/mobile/nearby", mapOf("lat" to lat.toString(), "lon" to lon.toString()))
-        return (response.optJSONArray("stops") ?: JSONArray()).objects().mapNotNull(::parseStop)
+        return withContext(Dispatchers.Default) {
+            (response.optJSONArray("stops") ?: JSONArray()).objects().mapNotNull(::parseStop)
+        }
     }
 
     suspend fun stops(query: String): List<Stop> {
         if (isDemo) return SignalDemo.stops(query)
         val response = getJson("/api/stop-finder", mapOf("query" to query))
-        return (response.optJSONArray("locations") ?: JSONArray()).objects()
-            .mapNotNull(::parseStop)
-            .filterNot { isNonStopId(it.id) }
+        return withContext(Dispatchers.Default) {
+            (response.optJSONArray("locations") ?: JSONArray()).objects()
+                .mapNotNull(::parseStop)
+                .filterNot { isNonStopId(it.id) }
+        }
     }
 
     suspend fun alerts(): List<ServiceAlert> {
         if (isDemo) return emptyList()
         val response = getJson("/api/mobile/alerts")
-        return (response.optJSONArray("alerts") ?: response.optJSONArray("items") ?: JSONArray())
-            .objects()
-            .mapIndexedNotNull(::parseAlert)
+        return withContext(Dispatchers.Default) {
+            (response.optJSONArray("alerts") ?: response.optJSONArray("items") ?: JSONArray())
+                .objects()
+                .mapIndexedNotNull(::parseAlert)
+        }
     }
 
-    suspend fun departures(station: String): List<Journey> {
+    suspend fun departures(
+        station: String,
+        mode: VehicleMode? = null,
+        limit: Int? = null,
+    ): List<Journey> {
         if (isDemo) return SignalDemo.departures(station)
-        val loaded = parseJourneys(getJson("/api/mobile/departures", mapOf("station" to station)))
-        prefs.edit { putString(departuresCacheKey(station), encodeArray(loaded.map(::encodeJourney)).toString()) }
-        return loaded
+        val params = buildMap {
+            put("station", station)
+            mode?.let { put("mode", modeToApiParam(it)) }
+            limit?.let { put("limit", it.coerceIn(1, 150).toString()) }
+        }
+        val response = getJson("/api/mobile/departures", params)
+        return withContext(Dispatchers.Default) {
+            val loaded = parseJourneys(response)
+            if (mode == null) {
+                departuresCache.put(station, loaded)
+            }
+            loaded
+        }
+    }
+
+    fun cachedDeparturesWithMeta(
+        station: String,
+        maxAgeMs: Long = DEFAULT_DEPARTURES_CACHE_MAX_AGE_MS,
+    ): CachedDepartures? {
+        if (isDemo) return CachedDepartures(SignalDemo.departures(station), System.currentTimeMillis())
+        return departuresCache.get(station, maxAgeMs)
     }
 
     /** Last successful result for instant station reopen while the live request refreshes. */
-    fun cachedDepartures(station: String): List<Journey> =
-        if (isDemo) SignalDemo.departures(station)
-        else parseArray(prefs.getString(departuresCacheKey(station), null)) { parseJourney(it) }
+    fun cachedDepartures(station: String): List<Journey> {
+        val cached = cachedDeparturesWithMeta(station) ?: return emptyList()
+        if (isDemo) return cached.journeys
+        return filterUpcomingDepartures(cached.journeys)
+    }
 
     suspend fun journeys(
         from: String,
@@ -233,20 +594,12 @@ class SignalRepository(
             date?.let { put("date", it) }
             time?.let { put("time", it) }
             put("arriveBy", arriveBy.toString())
-            mode?.let {
-                put(
-                    "mode",
-                    when (it) {
-                        VehicleMode.TRAIN -> "train"
-                        VehicleMode.METRO -> "metro"
-                        VehicleMode.LIGHT_RAIL -> "lightRail"
-                        VehicleMode.BUS -> "bus"
-                        VehicleMode.FERRY -> "ferry"
-                    },
-                )
-            }
+            mode?.let { put("mode", modeToApiParam(it)) }
         }
-        return parseJourneys(getJson("/api/mobile/journeys", params))
+        val response = getJson("/api/mobile/journeys", params)
+        return withContext(Dispatchers.Default) {
+            parseJourneys(response)
+        }
     }
 
     suspend fun vehicles(
@@ -265,7 +618,7 @@ class SignalRepository(
             minLat < maxLat && minLon < maxLon
         val params = buildMap {
             tripId?.let { put("tripId", it) }
-            mode?.let { put("mode", if (it == VehicleMode.LIGHT_RAIL) "lightRail" else it.name.lowercase()) }
+            mode?.let { put("mode", modeToApiParam(it)) }
             if (hasValidBbox) {
                 put("minLat", minLat.toString())
                 put("maxLat", maxLat.toString())
@@ -276,38 +629,76 @@ class SignalRepository(
                 put("limit", limit.coerceIn(1, MAX_VEHICLE_LIMIT).toString())
             }
         }
-        val cacheKey = "$KEY_LAST_VEHICLES:${mode?.name.orEmpty()}:${tripId.orEmpty()}"
         return try {
             val response = getJson("/api/mobile/vehicles", params)
-            val fetchedAt = response.optLongOrNull("fetchedAt")
-            val snapshot = VehicleSnapshot(
-                vehicles = (response.optJSONArray("vehicles") ?: JSONArray()).objects().mapNotNull(::parseVehicle),
-                fetchedAt = fetchedAt,
+            val snapshot = withContext(Dispatchers.Default) {
+                parseVehicleSnapshotJson(response)
+            }
+            vehicleCache.put(
+                mode = mode,
+                tripId = tripId,
+                minLat = if (hasValidBbox) minLat else null,
+                maxLat = if (hasValidBbox) maxLat else null,
+                minLon = if (hasValidBbox) minLon else null,
+                maxLon = if (hasValidBbox) maxLon else null,
+                snapshot = snapshot,
             )
-            prefs.edit { putString(cacheKey, encodeVehicleSnapshot(snapshot).toString()) }
             snapshot
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: SignalException) {
-            readLastVehicleSnapshot(cacheKey) ?: throw error
+            currentCoroutineContext().ensureActive()
+            val cached = vehicleCache.get(
+                mode = mode,
+                tripId = tripId,
+                minLat = if (hasValidBbox) minLat else null,
+                maxLat = if (hasValidBbox) maxLat else null,
+                minLon = if (hasValidBbox) minLon else null,
+                maxLon = if (hasValidBbox) maxLon else null,
+            ) ?: throw error
+            cached.copy(isStaleCache = true, cacheError = error.userMessage)
         }
     }
 
-    suspend fun timetable(station: String, date: String): Timetable {
+    suspend fun timetable(station: String, date: String, time: String? = null): Timetable {
         if (isDemo) return SignalDemo.timetable(station, date)
-        return parseTimetable(getJson("/api/mobile/timetable", mapOf("station" to station, "date" to date)))
+        val params = buildMap {
+            put("station", station)
+            put("date", date)
+            if (!time.isNullOrBlank()) put("time", time)
+        }
+        val response = getJson("/api/mobile/timetable", params)
+        return withContext(Dispatchers.Default) {
+            val parsed = parseTimetable(response)
+            parsed.copy(
+                requestedStationId = parsed.requestedStationId ?: station,
+                requestedTime = parsed.requestedTime ?: time,
+            )
+        }
     }
 
     fun savedTimetables(): List<Timetable> = parseArray(prefs.getString(KEY_TIMETABLES, null)) { parseTimetable(it) }
 
     fun saveTimetable(timetable: Timetable) {
-        val normalized = timetable.copy(savedAt = System.currentTimeMillis())
-        val key = timetableKey(normalized.station.id, normalized.date)
-        val updated = savedTimetables().filterNot { timetableKey(it.station.id, it.date) == key } + normalized
+        val effectiveStationId = timetable.requestedStationId?.takeIf { it.isNotBlank() } ?: timetable.station.id
+        val normalized = timetable.copy(
+            savedAt = System.currentTimeMillis(),
+            requestedStationId = effectiveStationId,
+        )
+        val key = timetableKey(effectiveStationId, normalized.date)
+        val updated = savedTimetables().filterNot {
+            val existingId = it.requestedStationId?.takeIf { s -> s.isNotBlank() } ?: it.station.id
+            timetableKey(existingId, it.date) == key
+        } + normalized
         prefs.edit { putString(KEY_TIMETABLES, encodeArray(updated.map(::encodeTimetable)).toString()) }
     }
 
     fun removeTimetable(stationId: String, date: String) {
         val key = timetableKey(stationId, date)
-        val updated = savedTimetables().filterNot { timetableKey(it.station.id, it.date) == key }
+        val updated = savedTimetables().filterNot {
+            val existingId = it.requestedStationId?.takeIf { s -> s.isNotBlank() } ?: it.station.id
+            timetableKey(existingId, it.date) == key
+        }
         prefs.edit { putString(KEY_TIMETABLES, encodeArray(updated.map(::encodeTimetable)).toString()) }
     }
 
@@ -328,223 +719,22 @@ class SignalRepository(
     fun favorites(): List<Journey> = parseArray(prefs.getString(KEY_FAVORITES, null)) { parseJourney(it) }
 
     fun toggleFavorite(journey: Journey) {
-        val key = journey.id.ifBlank { "${journey.line}|${journey.departure}|${journey.destination}" }
+        val key = journeyFavoriteKey(journey)
         val existing = favorites()
-        val updated = if (existing.any { (it.id.ifBlank { "${it.line}|${it.departure}|${it.destination}" }) == key }) {
-            existing.filterNot { (it.id.ifBlank { "${it.line}|${it.departure}|${it.destination}" }) == key }
+        val updated = if (existing.any { journeyFavoriteKey(it) == key }) {
+            existing.filterNot { journeyFavoriteKey(it) == key }
         } else {
             existing + journey
         }
         prefs.edit { putString(KEY_FAVORITES, encodeArray(updated.map(::encodeJourney)).toString()) }
     }
 
-    private suspend fun getJson(path: String, params: Map<String, String> = emptyMap()): JSONObject = withContext(Dispatchers.IO) {
-        if (!isAllowedBaseUrl(rootUrl, BuildConfig.DEBUG)) {
-            throw SignalException.Connection("Insecure server URL rejected")
-        }
-        val query = params.entries.joinToString("&") { (key, value) -> "${key.urlEncoded()}=${value.urlEncoded()}" }
-        val pathWithQuery = if (query.isEmpty()) path else "$path?$query"
-        val url = URL(rootUrl + pathWithQuery)
-        if (!isAllowedUrl(url, BuildConfig.DEBUG)) {
-            throw SignalException.Connection("Insecure request protocol rejected")
-        }
-        val startNs = System.nanoTime()
-        val connection = try {
-            (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("Accept", "application/json")
-                useCaches = false
-            }
-        } catch (error: Exception) {
-            logHttpDebug("GET", pathWithQuery, null, startNs)
-            throw SignalException.Connection("Could not connect to the Next Signal server", error)
-        }
-        try {
-            val status = connection.responseCode
-            logHttpDebug("GET", pathWithQuery, status, startNs)
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (status !in 200..299) throw SignalException.Http(status, "Next Signal returned HTTP $status")
-            try {
-                JSONObject(body)
-            } catch (error: JSONException) {
-                throw SignalException.InvalidResponse("Next Signal returned invalid JSON", error)
-            }
-        } catch (error: SignalException) {
-            throw error
-        } catch (error: Exception) {
-            logHttpDebug("GET", pathWithQuery, null, startNs)
-            throw SignalException.Connection("Could not load current transport data", error)
-        } finally {
-            connection.disconnect()
-        }
-    }
+    private suspend fun getJson(path: String, params: Map<String, String> = emptyMap()): JSONObject =
+        fetchJson(rootUrl, path, params, BuildConfig.DEBUG, READ_TIMEOUT_MS)
 
-    private fun logHttpDebug(method: String, pathWithQuery: String, status: Int?, startNs: Long) {
-        if (!BuildConfig.DEBUG) return
-        val durationMs = (System.nanoTime() - startNs) / 1_000_000L
-        val statusText = status?.toString() ?: "ERR"
-        runCatching { Log.d("SignalHttp", "$method $pathWithQuery -> $statusText (${durationMs}ms)") }
-    }
+    private fun parseJourneys(json: JSONObject): List<Journey> = parseJourneysJson(json)
 
-    private fun readLastVehicleSnapshot(cacheKey: String): VehicleSnapshot? = try {
-        prefs.getString(cacheKey, null)?.let { parseVehicleSnapshot(JSONObject(it)) }
-    } catch (_: Exception) { null }
-
-    private fun parseJourneys(json: JSONObject): List<Journey> =
-        (json.optJSONArray("journeys") ?: JSONArray()).objects().mapNotNull(::parseJourney)
-
-    private fun parseJourney(json: JSONObject): Journey? {
-        val legs = json.optJSONArray("legs")
-        if (legs != null && legs.objects().any { it.has("transportation") } && !json.has("line")) {
-            return parseLegacyJourney(json, legs)
-        }
-        val line = json.optString("line").ifBlank { json.optString("route") }
-        val destination = json.optString("destination")
-        val calls = (json.optJSONArray("calls") ?: json.optJSONArray("stops") ?: JSONArray())
-            .objects().mapNotNull(::parseCall)
-        if (line.isBlank() && destination.isBlank() && calls.isEmpty()) return null
-        val mode = parseMode(json.optString("mode"), line)
-        val rawPlatform = json.optNullableString("platform")?.let(::sanitizeRiderText)?.takeIf { it.isNotBlank() }
-        return Journey(
-            id = json.optString("id", "${line}|${json.optString("departure")}|${destination}"),
-            line = line,
-            destination = destination,
-            mode = mode,
-            calls = calls,
-            platform = rawPlatform,
-            status = json.optString("status", "Scheduled"),
-            departure = json.optNullableString("departure"),
-            expected = json.optNullableString("expected"),
-            serviceDate = json.optNullableString("serviceDate"),
-            source = json.optNullableString("source"),
-            arrival = json.optNullableString("arrival"),
-            durationMinutes = json.optInt("durationMinutes", -1).takeIf { it >= 0 },
-            legs = (json.optJSONArray("legs") ?: JSONArray()).objects().map {
-                JourneyLeg(
-                    mode = it.optString("mode"),
-                    line = it.optString("line"),
-                    from = it.optNullableString("from"),
-                    to = it.optNullableString("to"),
-                    departure = it.optNullableString("departure"),
-                    arrival = it.optNullableString("arrival"),
-                    arrivalPlatform = it.optNullableString("arrivalPlatform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
-                )
-            },
-            occupancy = json.optNullableString("occupancy"),
-            fare = json.optDoubleOrNull("fare"),
-            isPeak = json.optBooleanOrNull("isPeak"),
-            path = (json.optJSONArray("path") ?: JSONArray()).let { arr ->
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val pt = arr.optJSONArray(i) ?: continue
-                        if (pt.length() < 2) continue
-                        val lat = pt.optDouble(0, Double.NaN)
-                        val lon = pt.optDouble(1, Double.NaN)
-                        if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) {
-                            add(lat to lon)
-                        }
-                    }
-                }
-            },
-        )
-    }
-
-    private fun parseLegacyJourney(journey: JSONObject, legs: JSONArray): Journey? {
-        val calls = mutableListOf<Call>()
-        var line = ""
-        var destination = ""
-        var platform: String? = null
-        var status = "Scheduled"
-        var departure: String? = null
-        var expected: String? = null
-        var mode = VehicleMode.TRAIN
-        for (leg in legs.objects()) {
-            val origin = leg.optJSONObject("origin") ?: continue
-            val end = leg.optJSONObject("destination") ?: continue
-            val transportation = leg.optJSONObject("transportation") ?: JSONObject()
-            val serviceName = transportation.optString("name").ifBlank { transportation.optString("number") }
-            val legMode = transportation.optJSONObject("product")?.optIntOrNull("class")?.let(::parseTfnswProductClass)
-                ?: VehicleMode.TRAIN
-            if (transportation.optJSONObject("product") != null) {
-                line = serviceName.ifBlank { line }
-                mode = legMode
-                destination = end.optString("name").substringBefore(",").ifBlank { destination }
-                departure = origin.optString("departureTimeEstimated").ifBlank { origin.optString("departureTimePlanned") }.ifBlank { departure }
-                expected = departure
-                val props = transportation.optJSONObject("properties") ?: JSONObject()
-                platform = (props.optNullableString("platformName") ?: props.optNullableString("plannedPlatformName"))
-                    ?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank)
-                if (leg.optJSONArray("realtimeStatus") != null) status = "Live"
-                if (leg.optInt("occupancyStatus", 0) > 0) status += " · Capacity reported"
-            }
-            if (calls.isEmpty()) {
-                val origStop = parseStop(origin) ?: continue
-                calls += Call(
-                    stop = origStop,
-                    time = origin.optString("departureTimeEstimated").ifBlank { origin.optString("departureTimePlanned") }.ifBlank { null },
-                    line = serviceName.ifBlank { null },
-                    mode = legMode,
-                )
-            }
-            val sequence = leg.optJSONArray("stopSequence")
-            sequence?.objects()?.forEach { stopJson ->
-                val stop = parseStop(stopJson) ?: return@forEach
-                val time = stopJson.optString("arrivalTimeEstimated")
-                    .ifBlank { stopJson.optString("arrivalTimePlanned") }
-                    .ifBlank { stopJson.optString("departureTimePlanned") }
-                    .ifBlank { null }
-                if (calls.lastOrNull()?.stop?.id != stop.id) {
-                    calls += Call(stop = stop, time = time, line = serviceName.ifBlank { null }, mode = legMode)
-                }
-            }
-            val destinationStop = parseStop(end)
-            if (destinationStop != null && calls.lastOrNull()?.stop?.id != destinationStop.id) {
-                calls += Call(
-                    stop = destinationStop,
-                    time = end.optString("arrivalTimeEstimated").ifBlank { end.optString("arrivalTimePlanned") }.ifBlank { null },
-                    line = serviceName.ifBlank { null },
-                    mode = legMode,
-                )
-            }
-        }
-        if (line.isBlank()) line = "Journey"
-        return Journey(
-            id = journey.optString("id", "${line}|${departure}|${destination}"),
-            line = line,
-            destination = destination,
-            mode = mode,
-            calls = calls,
-            platform = platform,
-            status = status,
-            departure = departure,
-            expected = expected,
-        )
-    }
-
-    private fun parseCall(json: JSONObject): Call? {
-        val stop = json.optJSONObject("stop")?.let(::parseStop) ?: parseStop(json) ?: return null
-        val callLine = json.optNullableString("line")
-        val rawMode = json.optNullableString("mode")
-        val callMode = when {
-            rawMode != null -> parseModeStringOrNull(rawMode)
-            callLine != null -> parseVehicleModeOrNull(callLine)
-            else -> stop.mode
-        }
-        return Call(
-            stop = stop,
-            time = json.optNullableString("time") ?: json.optNullableString("arrival") ?: json.optNullableString("departure"),
-            line = callLine,
-            platform = json.optNullableString("platform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
-            arrivalPlatform = json.optNullableString("arrivalPlatform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
-            departurePlatform = json.optNullableString("departurePlatform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
-            isTransfer = json.optBoolean("isTransfer", false),
-            transferToLine = json.optNullableString("transferToLine"),
-            mode = callMode,
-        )
-    }
+    private fun parseJourney(json: JSONObject): Journey? = parseJourneyJson(json)
 
     private fun parseAlert(index: Int, json: JSONObject): ServiceAlert? {
         val title = json.optNullableString("title")
@@ -579,97 +769,15 @@ class SignalRepository(
 
     private fun parseStop(json: JSONObject): Stop? = parseStopJson(json)
 
-    private fun parseVehicle(json: JSONObject): Vehicle? {
-        val lat = json.optDoubleOrNull("lat") ?: json.optDoubleOrNull("latitude") ?: return null
-        val lon = json.optDoubleOrNull("lon") ?: json.optDoubleOrNull("longitude") ?: return null
-        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
-        val route = json.optNullableString("route")
-        val mode = parseMode(json.optString("mode"), json.optString("line").ifBlank { route.orEmpty() })
-        val rawLocationLabel = json.optNullableString("locationLabel")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank)
-        return Vehicle(
-            id = json.optString("id").ifBlank { json.optString("vehicleId", "vehicle") },
-            tripId = json.optString("tripId").ifBlank { json.optString("id") },
-            mode = mode,
-            lat = lat,
-            lon = lon,
-            observedAt = json.optLongOrNull("observedAt"),
-            stopId = json.optNullableString("stopId"),
-            stopSequence = json.optIntOrNull("stopSequence"),
-            currentStatus = json.optNullableString("currentStatus"),
-            serviceDate = json.optNullableString("serviceDate"),
-            source = json.optNullableString("source"),
-            occupancy = json.optNullableString("occupancy"),
-            route = route,
-            label = json.optNullableString("label"),
-            locationLabel = rawLocationLabel,
-        )
-    }
+    private fun parseVehicle(json: JSONObject): Vehicle? = parseVehicleJson(json)
 
-    private fun parseTimetable(json: JSONObject): Timetable {
-        val station = parseStop(json.optJSONObject("station") ?: JSONObject().put("id", json.optString("stationId")).put("name", json.optString("stationName")))
-            ?: Stop(json.optString("stationId", "station"), json.optString("stationName", "Station"))
-        return Timetable(
-            station = station,
-            date = json.optString("date"),
-            journeys = (json.optJSONArray("journeys") ?: JSONArray()).objects().mapNotNull(::parseJourney),
-            savedAt = json.optLongOrNull("savedAt"),
-            completeness = json.optString("completeness").takeIf { it.isNotBlank() && it != "null" },
-        )
-    }
+    private fun parseTimetable(json: JSONObject): Timetable = parseTimetableJson(json)
 
-    private fun parseVehicleSnapshot(json: JSONObject) = VehicleSnapshot(
-        (json.optJSONArray("vehicles") ?: JSONArray()).objects().mapNotNull(::parseVehicle),
-        json.optLongOrNull("fetchedAt"),
-    )
+    private fun encodeTimetable(value: Timetable): JSONObject = encodeTimetableJson(value)
 
-    private fun encodeTimetable(value: Timetable) = JSONObject()
-        .put("station", encodeStop(value.station))
-        .put("date", value.date)
-        .put("journeys", encodeArray(value.journeys.map(::encodeJourney)))
-        .put("savedAt", value.savedAt ?: JSONObject.NULL)
-        .put("completeness", value.completeness ?: JSONObject.NULL)
+    private fun encodeJourney(value: Journey): JSONObject = encodeJourneyJson(value)
 
-    private fun encodeJourney(value: Journey) = JSONObject()
-        .put("id", value.id).put("line", value.line).put("destination", value.destination)
-        .put("mode", value.mode.name.lowercase()).put("calls", encodeArray(value.calls.map { call ->
-            JSONObject()
-                .put("stop", encodeStop(call.stop))
-                .put("time", call.time ?: JSONObject.NULL)
-                .put("line", call.line ?: JSONObject.NULL)
-                .put("platform", call.platform ?: JSONObject.NULL)
-                .put("arrivalPlatform", call.arrivalPlatform ?: JSONObject.NULL)
-                .put("departurePlatform", call.departurePlatform ?: JSONObject.NULL)
-                .put("isTransfer", call.isTransfer)
-                .put("transferToLine", call.transferToLine ?: JSONObject.NULL)
-                .put("mode", call.mode?.name?.lowercase() ?: JSONObject.NULL)
-        }))
-        .put("platform", value.platform ?: JSONObject.NULL).put("status", value.status)
-        .put("departure", value.departure ?: JSONObject.NULL).put("expected", value.expected ?: JSONObject.NULL)
-        .put("serviceDate", value.serviceDate ?: JSONObject.NULL).put("source", value.source ?: JSONObject.NULL)
-        .put("arrival", value.arrival ?: JSONObject.NULL).put("durationMinutes", value.durationMinutes ?: JSONObject.NULL)
-        .put("occupancy", value.occupancy ?: JSONObject.NULL)
-        .put("fare", value.fare ?: JSONObject.NULL)
-        .put("isPeak", value.isPeak ?: JSONObject.NULL)
-        .put("path", JSONArray().apply {
-            value.path.forEach { (lat, lon) ->
-                put(JSONArray().put(lat).put(lon))
-            }
-        })
-        .put("legs", encodeArray(value.legs.map {
-            JSONObject().put("mode", it.mode).put("line", it.line)
-                .put("from", it.from).put("to", it.to).put("departure", it.departure).put("arrival", it.arrival)
-                .put("arrivalPlatform", it.arrivalPlatform ?: JSONObject.NULL)
-        }))
-
-    private fun encodeStop(value: Stop) = JSONObject()
-        .put("id", value.id)
-        .put("name", value.name)
-        .put("lat", value.lat ?: JSONObject.NULL)
-        .put("lon", value.lon ?: JSONObject.NULL)
-        .put("mode", value.mode?.name?.lowercase() ?: JSONObject.NULL)
-        .put("modes", encodeArray(value.modes.map { it.name.lowercase() }))
-        .put("distanceMeters", value.distanceMeters ?: JSONObject.NULL)
-        .put("isHub", value.isHub)
+    private fun encodeStop(value: Stop): JSONObject = encodeStopJson(value)
 
     private fun parseCommute(json: JSONObject): SavedCommute? {
         val id = json.optNullableString("id") ?: return null
@@ -685,47 +793,422 @@ class SignalRepository(
         .put("origin", encodeStop(value.origin))
         .put("destination", encodeStop(value.destination))
 
-    private fun encodeVehicleSnapshot(value: VehicleSnapshot) = JSONObject()
-        .put("vehicles", encodeArray(value.vehicles.map { vehicle ->
-            JSONObject().put("id", vehicle.id).put("tripId", vehicle.tripId).put("mode", vehicle.mode.name.lowercase())
-                .put("lat", vehicle.lat).put("lon", vehicle.lon)
-                .put("observedAt", vehicle.observedAt ?: JSONObject.NULL).put("stopId", vehicle.stopId ?: JSONObject.NULL)
-                .put("stopSequence", vehicle.stopSequence ?: JSONObject.NULL).put("currentStatus", vehicle.currentStatus ?: JSONObject.NULL)
-                .put("serviceDate", vehicle.serviceDate ?: JSONObject.NULL).put("source", vehicle.source ?: JSONObject.NULL)
-                .put("occupancy", vehicle.occupancy ?: JSONObject.NULL)
-                .put("route", vehicle.route ?: JSONObject.NULL)
-                .put("label", vehicle.label ?: JSONObject.NULL)
-                .put("locationLabel", vehicle.locationLabel ?: JSONObject.NULL)
-        }))
-        .put("fetchedAt", value.fetchedAt ?: JSONObject.NULL)
-
-    private fun parseMode(raw: String, line: String): VehicleMode = parseVehicleMode(raw, line)
-
     private fun <T> parseArray(raw: String?, parser: (JSONObject) -> T?): List<T> = try {
         JSONArray(raw ?: "[]").objects().mapNotNull(parser)
     } catch (_: JSONException) { emptyList() }
 
     private fun timetableKey(stationId: String, date: String) = "$stationId|$date"
 
-    private companion object {
+    private fun modeToApiParam(mode: VehicleMode): String = when (mode) {
+        VehicleMode.TRAIN -> "train"
+        VehicleMode.METRO -> "metro"
+        VehicleMode.LIGHT_RAIL -> "lightRail"
+        VehicleMode.BUS -> "bus"
+        VehicleMode.FERRY -> "ferry"
+    }
+
+    internal companion object {
         const val PREFS = "next_signal_local_data"
         const val KEY_TIMETABLES = "saved_timetables"
         const val KEY_FAVORITES = "favorite_journeys"
         const val KEY_PREFERENCES = "rider_preferences"
-        const val KEY_LAST_VEHICLES = "last_vehicle_snapshot"
         const val KEY_ONBOARDED = "onboarding_complete"
         const val KEY_SAVED_COMMUTES = "saved_commutes"
         const val KEY_HOME_STATION = "home_station"
         const val KEY_WORK_STATION = "work_station"
+        const val KEY_LEGACY_CACHE_CLEANED = "legacy_cache_cleaned_v1"
         const val MAX_SAVED_COMMUTES = 8
+        const val MAX_CACHED_DEPARTURE_STATIONS = 15
+        const val DEFAULT_DEPARTURES_CACHE_MAX_AGE_MS = 30 * 60_000L
+        const val MAX_VEHICLE_CACHE_ENTRIES = 8
+        const val MAX_VEHICLE_CACHE_AGE_MS = 5 * 60_000L
         const val DEFAULT_VEHICLE_LIMIT = 120
         const val MAX_VEHICLE_LIMIT = 200
         const val CONNECT_TIMEOUT_MS = 5_000
-        const val READ_TIMEOUT_MS = 7_000
+        const val READ_TIMEOUT_MS = 15_000
     }
-
-    private fun departuresCacheKey(station: String) = "departures:${station.trim().lowercase()}"
 }
+
+internal suspend fun fetchJson(
+    rootUrl: String,
+    path: String,
+    params: Map<String, String> = emptyMap(),
+    isDebug: Boolean = BuildConfig.DEBUG,
+    readTimeoutMs: Int = SignalRepository.READ_TIMEOUT_MS,
+): JSONObject {
+    if (!isAllowedBaseUrl(rootUrl, isDebug)) {
+        throw SignalException.Connection("Insecure server URL rejected")
+    }
+    val query = params.entries.joinToString("&") { (key, value) -> "${key.urlEncoded()}=${value.urlEncoded()}" }
+    val pathWithQuery = if (query.isEmpty()) path else "$path?$query"
+    val url = URL(rootUrl + pathWithQuery)
+    if (!isAllowedUrl(url, isDebug)) {
+        throw SignalException.Connection("Insecure request protocol rejected")
+    }
+    val body = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        suspendCancellableCoroutine<String> { continuation ->
+            val startNs = System.nanoTime()
+            val connection = try {
+                (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = SignalRepository.CONNECT_TIMEOUT_MS
+                    readTimeout = readTimeoutMs
+                    setRequestProperty("Accept", "application/json")
+                    useCaches = false
+                }
+            } catch (error: Exception) {
+                logHttpDebug("GET", pathWithQuery, null, startNs, isDebug)
+                if (continuation.isActive) {
+                    continuation.resumeWithException(
+                        SignalException.Connection("Could not connect to the Next Signal server", error),
+                    )
+                }
+                return@suspendCancellableCoroutine
+            }
+            continuation.invokeOnCancellation {
+                runCatching { connection.disconnect() }
+            }
+            try {
+                if (!continuation.isActive) {
+                    runCatching { connection.disconnect() }
+                    return@suspendCancellableCoroutine
+                }
+                val status = connection.responseCode
+                logHttpDebug("GET", pathWithQuery, status, startNs, isDebug)
+                val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (!continuation.isActive) return@suspendCancellableCoroutine
+                if (status !in 200..299) {
+                    continuation.resumeWithException(SignalException.Http(status, "Next Signal returned HTTP $status"))
+                } else {
+                    continuation.resume(text)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SignalException) {
+                if (continuation.isActive) continuation.resumeWithException(error)
+            } catch (error: Exception) {
+                logHttpDebug("GET", pathWithQuery, null, startNs, isDebug)
+                if (continuation.isActive) {
+                    continuation.resumeWithException(
+                        SignalException.Connection("Could not load current transport data", error),
+                    )
+                }
+            } finally {
+                runCatching { connection.disconnect() }
+            }
+        }
+    }
+    return withContext(Dispatchers.Default) {
+        currentCoroutineContext().ensureActive()
+        try {
+            JSONObject(body)
+        } catch (error: JSONException) {
+            throw SignalException.InvalidResponse("Next Signal returned invalid JSON", error)
+        }
+    }
+}
+
+private fun logHttpDebug(method: String, pathWithQuery: String, status: Int?, startNs: Long, isDebug: Boolean) {
+    if (!isDebug) return
+    val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+    val statusText = status?.toString() ?: "ERR"
+    runCatching { Log.d("SignalHttp", "$method $pathWithQuery -> $statusText (${durationMs}ms)") }
+}
+
+internal fun parseJourneysJson(json: JSONObject): List<Journey> =
+    (json.optJSONArray("journeys") ?: JSONArray()).objects().mapNotNull(::parseJourneyJson)
+
+internal fun parseJourneyJson(json: JSONObject): Journey? {
+    val legs = json.optJSONArray("legs")
+    if (legs != null && legs.objects().any { it.has("transportation") } && !json.has("line")) {
+        return parseLegacyJourneyJson(json, legs)
+    }
+    val line = json.optString("line").ifBlank { json.optString("route") }
+    val destination = json.optString("destination")
+    val calls = (json.optJSONArray("calls") ?: json.optJSONArray("stops") ?: JSONArray())
+        .objects().mapNotNull(::parseCallJson)
+    if (line.isBlank() && destination.isBlank() && calls.isEmpty()) return null
+    val mode = parseVehicleMode(json.optString("mode"), line)
+    val rawPlatform = json.optNullableString("platform")?.let(::sanitizeRiderText)?.takeIf { it.isNotBlank() }
+    return Journey(
+        id = json.optString("id", "${line}|${json.optString("departure")}|${destination}"),
+        line = line,
+        destination = destination,
+        mode = mode,
+        calls = calls,
+        platform = rawPlatform,
+        status = json.optString("status", "Scheduled"),
+        departure = json.optNullableString("departure"),
+        expected = json.optNullableString("expected"),
+        serviceDate = json.optNullableString("serviceDate"),
+        source = json.optNullableString("source"),
+        arrival = json.optNullableString("arrival"),
+        durationMinutes = json.optInt("durationMinutes", -1).takeIf { it >= 0 },
+        legs = (json.optJSONArray("legs") ?: JSONArray()).objects().map {
+            JourneyLeg(
+                mode = it.optString("mode"),
+                line = it.optString("line"),
+                from = it.optNullableString("from"),
+                to = it.optNullableString("to"),
+                departure = it.optNullableString("departure"),
+                arrival = it.optNullableString("arrival"),
+                platform = it.optNullableString("platform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
+                arrivalPlatform = it.optNullableString("arrivalPlatform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
+                tripId = it.optNullableString("tripId"),
+                source = it.optNullableString("source"),
+                serviceDate = it.optNullableString("serviceDate"),
+            )
+        },
+        occupancy = json.optNullableString("occupancy"),
+        fare = json.optDoubleOrNull("fare"),
+        isPeak = json.optBooleanOrNull("isPeak"),
+        path = (json.optJSONArray("path") ?: JSONArray()).let { arr ->
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val pt = arr.optJSONArray(i) ?: continue
+                    if (pt.length() < 2) continue
+                    val lat = pt.optDouble(0, Double.NaN)
+                    val lon = pt.optDouble(1, Double.NaN)
+                    if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) {
+                        add(lat to lon)
+                    }
+                }
+            }
+        },
+        destinationStopId = json.optNullableString("destinationStopId"),
+    )
+}
+
+private fun parseLegacyJourneyJson(journey: JSONObject, legs: JSONArray): Journey? {
+    val calls = mutableListOf<Call>()
+    var line = ""
+    var destination = ""
+    var platform: String? = null
+    var status = "Scheduled"
+    var departure: String? = null
+    var expected: String? = null
+    var mode = VehicleMode.TRAIN
+    for (leg in legs.objects()) {
+        val origin = leg.optJSONObject("origin") ?: continue
+        val end = leg.optJSONObject("destination") ?: continue
+        val transportation = leg.optJSONObject("transportation") ?: JSONObject()
+        val serviceName = transportation.optString("name").ifBlank { transportation.optString("number") }
+        val legMode = transportation.optJSONObject("product")?.optIntOrNull("class")?.let(::parseTfnswProductClass)
+            ?: VehicleMode.TRAIN
+        if (transportation.optJSONObject("product") != null) {
+            line = serviceName.ifBlank { line }
+            mode = legMode
+            destination = end.optString("name").substringBefore(",").ifBlank { destination }
+            departure = origin.optString("departureTimeEstimated").ifBlank { origin.optString("departureTimePlanned") }.ifBlank { departure }
+            expected = departure
+            val props = transportation.optJSONObject("properties") ?: JSONObject()
+            platform = (props.optNullableString("platformName") ?: props.optNullableString("plannedPlatformName"))
+                ?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank)
+            if (leg.optJSONArray("realtimeStatus") != null) status = "Live"
+            if (leg.optInt("occupancyStatus", 0) > 0) status += " · Capacity reported"
+        }
+        if (calls.isEmpty()) {
+            val origStop = parseStopJson(origin) ?: continue
+            calls += Call(
+                stop = origStop,
+                time = origin.optString("departureTimeEstimated").ifBlank { origin.optString("departureTimePlanned") }.ifBlank { null },
+                line = serviceName.ifBlank { null },
+                mode = legMode,
+            )
+        }
+        val sequence = leg.optJSONArray("stopSequence")
+        sequence?.objects()?.forEach { stopJson ->
+            if (stopJson.optBoolean("passing", false)) return@forEach
+            val stop = parseStopJson(stopJson) ?: return@forEach
+            val time = stopJson.optString("arrivalTimeEstimated")
+                .ifBlank { stopJson.optString("arrivalTimePlanned") }
+                .ifBlank { stopJson.optString("departureTimeEstimated") }
+                .ifBlank { stopJson.optString("departureTimePlanned") }
+                .ifBlank { null }
+            if (time == null) return@forEach
+            if (calls.lastOrNull()?.stop?.id != stop.id) {
+                calls += Call(stop = stop, time = time, line = serviceName.ifBlank { null }, mode = legMode)
+            }
+        }
+        val destinationStop = parseStopJson(end)
+        if (destinationStop != null && calls.lastOrNull()?.stop?.id != destinationStop.id) {
+            calls += Call(
+                stop = destinationStop,
+                time = end.optString("arrivalTimeEstimated").ifBlank { end.optString("arrivalTimePlanned") }.ifBlank { null },
+                line = serviceName.ifBlank { null },
+                mode = legMode,
+            )
+        }
+    }
+    if (line.isBlank()) line = "Journey"
+    return Journey(
+        id = journey.optString("id", "${line}|${departure}|${destination}"),
+        line = line,
+        destination = destination,
+        mode = mode,
+        calls = calls,
+        platform = platform,
+        status = status,
+        departure = departure,
+        expected = expected,
+    )
+}
+
+internal fun parseCallJson(json: JSONObject): Call? {
+    if (json.optBoolean("passing", false)) return null
+    val stop = json.optJSONObject("stop")?.let(::parseStopJson) ?: parseStopJson(json) ?: return null
+    val callLine = json.optNullableString("line")
+    val rawMode = json.optNullableString("mode")
+    val callMode = when {
+        rawMode != null -> parseModeStringOrNull(rawMode)
+        callLine != null -> parseVehicleModeOrNull(callLine)
+        else -> stop.mode
+    }
+    return Call(
+        stop = stop,
+        time = json.optNullableString("time") ?: json.optNullableString("arrival") ?: json.optNullableString("departure"),
+        line = callLine,
+        platform = json.optNullableString("platform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
+        arrivalPlatform = json.optNullableString("arrivalPlatform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
+        departurePlatform = json.optNullableString("departurePlatform")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
+        isTransfer = json.optBoolean("isTransfer", false),
+        transferToLine = json.optNullableString("transferToLine"),
+        mode = callMode,
+    )
+}
+
+internal fun parseVehicleJson(json: JSONObject): Vehicle? {
+    val lat = json.optDoubleOrNull("lat") ?: json.optDoubleOrNull("latitude") ?: return null
+    val lon = json.optDoubleOrNull("lon") ?: json.optDoubleOrNull("longitude") ?: return null
+    if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+    val route = json.optNullableString("route")
+    val mode = parseVehicleMode(json.optString("mode"), json.optString("line").ifBlank { route.orEmpty() })
+    val rawLocationLabel = json.optNullableString("locationLabel")?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank)
+    return Vehicle(
+        id = json.optString("id").ifBlank { json.optString("vehicleId", "vehicle") },
+        tripId = json.optString("tripId").ifBlank { json.optString("id") },
+        mode = mode,
+        lat = lat,
+        lon = lon,
+        observedAt = json.optLongOrNull("observedAt"),
+        stopId = json.optNullableString("stopId"),
+        stopSequence = json.optIntOrNull("stopSequence"),
+        currentStatus = json.optNullableString("currentStatus"),
+        serviceDate = json.optNullableString("serviceDate"),
+        source = json.optNullableString("source"),
+        occupancy = json.optNullableString("occupancy"),
+        route = route,
+        label = json.optNullableString("label"),
+        locationLabel = rawLocationLabel,
+    )
+}
+
+internal fun parseVehicleSnapshotJson(json: JSONObject): VehicleSnapshot {
+    val fetchedAt = json.optLongOrNull("fetchedAt")
+    val unavailableFeeds = (json.optJSONArray("unavailableFeeds") ?: JSONArray()).let { arr ->
+        buildList {
+            for (i in 0 until arr.length()) {
+                val feed = arr.optString(i).trim()
+                if (feed.isNotBlank()) add(feed)
+            }
+        }.distinct()
+    }
+    return VehicleSnapshot(
+        vehicles = (json.optJSONArray("vehicles") ?: JSONArray()).objects().mapNotNull(::parseVehicleJson),
+        fetchedAt = fetchedAt,
+        unavailableFeeds = unavailableFeeds,
+        isStaleCache = false,
+        cacheError = null,
+    )
+}
+
+internal fun parseTimetableJson(json: JSONObject): Timetable {
+    val station = parseStopJson(
+        json.optJSONObject("station")
+            ?: JSONObject().put("id", json.optString("stationId")).put("name", json.optString("stationName")),
+    ) ?: Stop(json.optString("stationId", "station"), json.optString("stationName", "Station"))
+    return Timetable(
+        station = station,
+        date = json.optString("date"),
+        journeys = (json.optJSONArray("journeys") ?: JSONArray()).objects().mapNotNull(::parseJourneyJson),
+        savedAt = json.optLongOrNull("savedAt"),
+        completeness = json.optString("completeness").takeIf { it.isNotBlank() && it != "null" },
+        requestedStationId = json.optNullableString("requestedStationId"),
+        requestedTime = json.optNullableString("requestedTime"),
+        nextTime = json.optNullableString("nextTime"),
+    )
+}
+
+internal fun encodeTimetableJson(value: Timetable): JSONObject = JSONObject()
+    .put("station", encodeStopJson(value.station))
+    .put("date", value.date)
+    .put("journeys", encodeArray(value.journeys.map(::encodeJourneyJson)))
+    .put("savedAt", value.savedAt ?: JSONObject.NULL)
+    .put("completeness", value.completeness ?: JSONObject.NULL)
+    .put("requestedStationId", value.requestedStationId ?: JSONObject.NULL)
+    .put("requestedTime", value.requestedTime ?: JSONObject.NULL)
+    .put("nextTime", value.nextTime ?: JSONObject.NULL)
+
+internal fun encodeJourneyJson(value: Journey): JSONObject = JSONObject()
+    .put("id", value.id)
+    .put("line", value.line)
+    .put("destination", value.destination)
+    .put("mode", value.mode.name.lowercase())
+    .put("calls", encodeArray(value.calls.map { call ->
+        JSONObject()
+            .put("stop", encodeStopJson(call.stop))
+            .put("time", call.time ?: JSONObject.NULL)
+            .put("line", call.line ?: JSONObject.NULL)
+            .put("platform", call.platform ?: JSONObject.NULL)
+            .put("arrivalPlatform", call.arrivalPlatform ?: JSONObject.NULL)
+            .put("departurePlatform", call.departurePlatform ?: JSONObject.NULL)
+            .put("isTransfer", call.isTransfer)
+            .put("transferToLine", call.transferToLine ?: JSONObject.NULL)
+            .put("mode", call.mode?.name?.lowercase() ?: JSONObject.NULL)
+    }))
+    .put("platform", value.platform ?: JSONObject.NULL)
+    .put("status", value.status)
+    .put("departure", value.departure ?: JSONObject.NULL)
+    .put("expected", value.expected ?: JSONObject.NULL)
+    .put("serviceDate", value.serviceDate ?: JSONObject.NULL)
+    .put("source", value.source ?: JSONObject.NULL)
+    .put("arrival", value.arrival ?: JSONObject.NULL)
+    .put("durationMinutes", value.durationMinutes ?: JSONObject.NULL)
+    .put("occupancy", value.occupancy ?: JSONObject.NULL)
+    .put("fare", value.fare ?: JSONObject.NULL)
+    .put("isPeak", value.isPeak ?: JSONObject.NULL)
+    .put("destinationStopId", value.destinationStopId ?: JSONObject.NULL)
+    .put("path", JSONArray().apply {
+        value.path.forEach { (lat, lon) ->
+            put(JSONArray().put(lat).put(lon))
+        }
+    })
+    .put("legs", encodeArray(value.legs.map {
+        JSONObject()
+            .put("mode", it.mode)
+            .put("line", it.line)
+            .put("from", it.from ?: JSONObject.NULL)
+            .put("to", it.to ?: JSONObject.NULL)
+            .put("departure", it.departure ?: JSONObject.NULL)
+            .put("arrival", it.arrival ?: JSONObject.NULL)
+            .put("platform", it.platform ?: JSONObject.NULL)
+            .put("arrivalPlatform", it.arrivalPlatform ?: JSONObject.NULL)
+            .put("tripId", it.tripId ?: JSONObject.NULL)
+            .put("source", it.source ?: JSONObject.NULL)
+            .put("serviceDate", it.serviceDate ?: JSONObject.NULL)
+    }))
+
+internal fun encodeStopJson(value: Stop): JSONObject = JSONObject()
+    .put("id", value.id)
+    .put("name", value.name)
+    .put("lat", value.lat ?: JSONObject.NULL)
+    .put("lon", value.lon ?: JSONObject.NULL)
+    .put("mode", value.mode?.name?.lowercase() ?: JSONObject.NULL)
+    .put("modes", encodeArray(value.modes.map { it.name.lowercase() }))
+    .put("distanceMeters", value.distanceMeters ?: JSONObject.NULL)
+    .put("isHub", value.isHub)
 
 private val DEBUG_LOCALHOST_BASE_REGEX = Regex("""^http://(?:127\.0\.0\.1|10\.0\.2\.2):\d+(?:/.*)?$""")
 private val HTTPS_BASE_REGEX = Regex("""^https://[a-zA-Z0-9.-]+(?::\d+)?(?:/.*)?$""")
@@ -755,10 +1238,6 @@ private val STREET_BUS_NAME_REGEX = Regex("\\b(?:opp|near|at|before|after)\\b", 
 
 private val RAW_TFNSW_EXACT_REGEX = Regex(
     """^(?:\..*|nsw:\S*|sj\d+-\S*|streetID:\S*|poiID:\S*|suburbID:\S*|G?\d{5,}|LRA\d+|SD\d+|[A-Za-z0-9-]+\.[A-Za-z0-9/._-]+)$""",
-    RegexOption.IGNORE_CASE,
-)
-private val RAW_TFNSW_FRAGMENT_REGEX = Regex(
-    """(?:^|\s)(?:Unit\s*\w+|tripId\S*|\.ES\S*|Loc|Sdgs|DIST|nsw:\S+|sj\d+-\S+)(?=\s|$)|\.ES\d+\S*""",
     RegexOption.IGNORE_CASE,
 )
 private val RAW_TFNSW_TOKEN_DETECT_REGEX = Regex(

@@ -159,26 +159,138 @@ export function getDistanceBand(mode: TransportMode, distanceKm: number): number
 }
 
 /**
- * Determines if a given date falls within the Sydney Trains peak window.
- * Peak: Mon-Thu 06:30-10:00 and 15:00-19:00 (06:00-10:00 for Intercity)
+ * Computes Easter Sunday (month 1-12, day 1-31) for a Gregorian year.
  */
-function checkIsOffPeak(date: Date, lineName: string = ""): boolean {
+function getEasterSunday(year: number): { month: number; day: number } {
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return { month, day };
+}
+
+function formatYmd(year: number, month: number, day: number): string {
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function nthWeekdayOfMonth(year: number, month: number, weekday: number, nth: number): number {
+  const firstDow = new Date(year, month - 1, 1).getDay();
+  const offset = (weekday - firstDow + 7) % 7;
+  return 1 + offset + (nth - 1) * 7;
+}
+
+/**
+ * Determines whether a wall-clock date is a NSW statewide public holiday.
+ * Uses local wall-clock getters (getFullYear, getMonth, getDate) to match checkIsOffPeak.
+ */
+export function isNswPublicHoliday(date: Date): boolean {
+  if (isNaN(date.getTime())) return false;
+  const year = date.getFullYear();
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const ymd = formatYmd(year, month, day);
+
+  const holidays = new Set<string>();
+  const addDate = (d: Date) => {
+    holidays.add(formatYmd(d.getFullYear(), d.getMonth() + 1, d.getDate()));
+  };
+  const addWithWeekendSubstitute = (m: number, d: number) => {
+    const base = new Date(year, m - 1, d);
+    addDate(base);
+    const dow = base.getDay();
+    if (dow === 6) {
+      addDate(new Date(year, m - 1, d + 2));
+    } else if (dow === 0) {
+      addDate(new Date(year, m - 1, d + 1));
+    }
+  };
+
+  // New Year's Day (Jan 1 + additional Mon if weekend)
+  addWithWeekendSubstitute(1, 1);
+  // Australia Day (Jan 26 + substitute Mon if weekend)
+  addWithWeekendSubstitute(1, 26);
+
+  // Easter: Good Friday (-2), Easter Saturday (-1), Easter Sunday (0), Easter Monday (+1)
+  const easter = getEasterSunday(year);
+  for (const offset of [-2, -1, 0, 1]) {
+    addDate(new Date(year, easter.month - 1, easter.day + offset));
+  }
+
+  // Anzac Day (Apr 25)
+  holidays.add(formatYmd(year, 4, 25));
+
+  // King's Birthday (2nd Monday in June)
+  holidays.add(formatYmd(year, 6, nthWeekdayOfMonth(year, 6, 1, 2)));
+
+  // Labour Day (1st Monday in October)
+  holidays.add(formatYmd(year, 10, nthWeekdayOfMonth(year, 10, 1, 1)));
+
+  // Christmas Day (Dec 25) & Boxing Day (Dec 26) with NSW substitute/additional weekdays
+  const dec25 = new Date(year, 11, 25);
+  const dec26 = new Date(year, 11, 26);
+  addDate(dec25);
+  addDate(dec26);
+  if (dec25.getDay() === 6) {
+    // Dec 25 Sat -> Mon Dec 27 (Christmas additional) & Dec 26 Sun -> Tue Dec 28 (Boxing Day additional)
+    addDate(new Date(year, 11, 27));
+    addDate(new Date(year, 11, 28));
+  } else if (dec25.getDay() === 0) {
+    // Dec 25 Sun -> Mon Dec 26 is Boxing Day, Tue Dec 27 is additional Christmas Day holiday
+    addDate(new Date(year, 11, 27));
+  } else if (dec26.getDay() === 6) {
+    // Dec 25 Fri, Dec 26 Sat -> Mon Dec 28 is additional Boxing Day holiday
+    addDate(new Date(year, 11, 28));
+  }
+
+  return holidays.has(ymd);
+}
+
+const INTERCITY_LINE_TOKENS = [
+  "BMT",
+  "CCN",
+  "SCO",
+  "HUN",
+  "SHL",
+  "BLUE MOUNTAINS",
+  "CENTRAL COAST",
+  "SOUTH COAST",
+  "HUNTER",
+  "SOUTHERN HIGHLANDS",
+];
+
+/**
+ * Determines if a given date falls within the Sydney Trains peak window.
+ * Peak: Mon-Thu 06:30-10:00 and 15:00-19:00 (06:00-10:00 for Intercity).
+ * Weekends, Fridays, and NSW public holidays are Off-Peak all day.
+ */
+function checkIsOffPeak(date: Date, lineName: string = "", isPublicHoliday: boolean = false): boolean {
   if (isNaN(date.getTime())) return true;
-  
+  if (isPublicHoliday) return true;
+
   const day = date.getDay(); // 0 = Sunday, 1 = Monday, 5 = Friday
   if (day === 0 || day === 5 || day === 6) return true; // Weekends and Fridays are always Off-Peak in Sydney
-  
+
   const hours = date.getHours();
   const minutes = date.getMinutes();
   const timeNum = hours + minutes / 60;
-  
+
   const upperLineName = lineName.toUpperCase();
-  const isIntercity = ["BMT", "CCN", "SCO", "HUN"].some(line => upperLineName.includes(line));
+  const isIntercity = INTERCITY_LINE_TOKENS.some(token => upperLineName.includes(token));
   const morningPeakStart = isIntercity ? 6.0 : 6.5;
 
   const isMorningPeak = timeNum >= morningPeakStart && timeNum < 10.0;
   const isAfternoonPeak = timeNum >= 15.0 && timeNum < 19.0;
-  
+
   return !(isMorningPeak || isAfternoonPeak);
 }
 
@@ -235,13 +347,15 @@ export function calculateOpalFare(params: FareRequest): OpalFareResult {
     cardType = 'adult',
     tapOnTime,
     lineName = '',
-    isPublicHoliday = false,
+    isPublicHoliday,
     isAirportJourney = false,
     transfer = null,
     accumulatedDailyFare = 0,
     accumulatedWeeklyFare = 0
   } = params;
   
+  const effectivePublicHoliday = isPublicHoliday ?? isNswPublicHoliday(tapOnTime);
+
   // Step 1: Apply CBD increment for train/metro
   let adjustedDistance = distanceKm;
   let cbdIncrementApplied = false;
@@ -258,15 +372,15 @@ export function calculateOpalFare(params: FareRequest): OpalFareResult {
   const band = getDistanceBand(mode, adjustedDistance);
   
   // Step 3: Determine if Off-Peak
-  const isOffPeak = checkIsOffPeak(tapOnTime, lineName);
+  const isOffPeak = checkIsOffPeak(tapOnTime, lineName, effectivePublicHoliday);
   const peakPeriod = !isOffPeak;
   
   // Step 4: Lookup base fare
-  const modeKey = mode === 'metro' ? 'train' : mode;
-  const cardKey = cardType === 'goldSenior' ? 'concession' : cardType;
+  const modeKey: keyof Pick<OpalFares, 'train' | 'bus' | 'lightRail' | 'ferry'> =
+    mode === 'metro' ? 'train' : mode;
+  const cardKey: 'adult' | 'concession' = cardType === 'goldSenior' ? 'concession' : cardType;
   
-  // @ts-ignore - the keys are valid based on the logic above
-  const fareTable = OPAL_FARES[modeKey][cardKey] as FareTable;
+  const fareTable = OPAL_FARES[modeKey][cardKey];
   const bandData = fareTable.bands[band - 1];
   let baseFare = peakPeriod ? bandData.peak : bandData.offPeak;
   

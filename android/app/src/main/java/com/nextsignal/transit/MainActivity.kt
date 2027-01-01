@@ -44,6 +44,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -78,16 +79,25 @@ class MainActivity : ComponentActivity() {
                         OnboardingScreen(
                             stationQuery = state.stationQuery,
                             stationMatches = state.stationMatches,
-                            selectedStation = state.station.takeIf { it.id.isNotEmpty() },
+                            selectedStation = state.onboardingHome ?: state.station.takeIf { it.id.isNotEmpty() },
+                            selectedHome = state.onboardingHome,
                             workQuery = state.destinationQuery,
                             workMatches = state.destinationMatches,
-                            selectedWork = state.workStation,
+                            selectedWork = state.onboardingWork,
+                            step = state.onboardingStep,
+                            onStepChange = state::updateOnboardingStep,
                             onHomeQueryChange = { state.query(SignalState.Lookup.STATION, it) },
                             onClearHomeQuery = { state.clearQuery(SignalState.Lookup.STATION) },
-                            onSelectHome = { state.select(SignalState.Lookup.STATION, it) },
+                            onSelectHome = {
+                                state.updateOnboardingHome(it)
+                                state.select(SignalState.Lookup.STATION, it)
+                            },
                             onWorkQueryChange = { state.query(SignalState.Lookup.DESTINATION, it) },
                             onClearWorkQuery = { state.clearQuery(SignalState.Lookup.DESTINATION) },
-                            onSelectWork = { state.select(SignalState.Lookup.DESTINATION, it) },
+                            onSelectWork = {
+                                state.updateOnboardingWork(it)
+                                state.select(SignalState.Lookup.DESTINATION, it)
+                            },
                             onComplete = { home, work ->
                                 if (home != null) {
                                     state.setHomeAndWork(home, work)
@@ -133,6 +143,18 @@ private fun SignalApp(state: SignalState, isDark: Boolean) {
     BackHandler(state.canGoBack) { state.back() }
 
     val animatorsEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
+    val saveableStateHolder = rememberSaveableStateHolder()
+    val savedTripAlerts = state.alertsForSavedTrips()
+    val savedTripAlertIds = remember(savedTripAlerts) { savedTripAlerts.map { it.id }.toSet() }
+    val saveCurrentCommute: () -> Unit = {
+        val o = state.origin
+        val d = state.destination
+        if (o != null && d != null) {
+            val fromLabel = cleanRiderLabel(o.name.substringBefore(','), "Origin")
+            val toLabel = cleanRiderLabel(d.name.substringBefore(','), "Destination")
+            state.addCommute("$fromLabel > $toLabel", o, d)
+        }
+    }
     val headerTitle = when (state.page) {
         NextScreen.DEPARTURES -> "Next Signal"
         NextScreen.PLAN -> "Plan a trip"
@@ -190,180 +212,216 @@ private fun SignalApp(state: SignalState, isDark: Boolean) {
                 },
                 label = "screen-transition",
             ) { currentPage ->
-                when (currentPage) {
-                    NextScreen.DEPARTURES -> DeparturesScreen(
-                        station = state.station,
-                        departures = state.departures,
-                        nearbyBusDepartures = state.nearbyBusDepartures,
-                        savedCommutes = state.savedCommutes,
-                        onOpenCommute = state::openCommute,
-                        onRemoveCommute = state::removeCommute,
-                        onAddCommute = { state.tab(NextScreen.PLAN) },
-                        onOpenLiveMap = { state.tab(NextScreen.LIVE) },
-                        onOpenAlerts = { state.open(NextScreen.ALERTS) },
-                        alertCount = state.alerts.size,
-                        query = state.stationQuery,
-                        matches = state.stationMatches,
-                        onQueryChange = { state.query(SignalState.Lookup.STATION, it) },
-                        onClearQuery = { state.clearQuery(SignalState.Lookup.STATION) },
-                        onSelectStop = { state.select(SignalState.Lookup.STATION, it) },
-                        onOpenTimetable = { state.showTimetable() },
-                        onOpenJourney = state::details,
-                        onTrackJourney = state::track,
-                        isLoading = state.departuresLoading,
-                        error = state.departuresError,
-                        nearby = state.nearbyMatches,
-                        nearbyLoading = state.nearbyLoading,
-                        onNearby = {
-                            val hasFine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                            val hasCoarse = context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                            if (hasFine || hasCoarse) {
-                                state.findNearby()
-                            } else {
+                saveableStateHolder.SaveableStateProvider(currentPage) {
+                    when (currentPage) {
+                        NextScreen.DEPARTURES -> DeparturesScreen(
+                            station = state.station,
+                            departures = state.departures,
+                            nearbyBusDepartures = state.nearbyBusDepartures,
+                            savedCommutes = state.savedCommutes,
+                            onOpenCommute = state::openCommute,
+                            onRemoveCommute = state::removeCommute,
+                            onAddCommute = { state.tab(NextScreen.PLAN) },
+                            onOpenLiveMap = { state.tab(NextScreen.LIVE) },
+                            onOpenAlerts = { state.open(NextScreen.ALERTS) },
+                            alertCount = state.alerts.size,
+                            query = state.stationQuery,
+                            matches = state.stationMatches,
+                            onQueryChange = { state.query(SignalState.Lookup.STATION, it) },
+                            onClearQuery = { state.clearQuery(SignalState.Lookup.STATION) },
+                            onSelectStop = { state.select(SignalState.Lookup.STATION, it) },
+                            onOpenTimetable = { state.showTimetable() },
+                            onOpenJourney = state::details,
+                            onTrackJourney = state::track,
+                            isLoading = state.departuresLoading,
+                            error = state.departuresError,
+                            nearby = state.nearbyMatches,
+                            nearbyLoading = state.nearbyLoading,
+                            onNearby = {
+                                val hasFine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                                val hasCoarse = context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                                if (hasFine || hasCoarse) {
+                                    state.findNearby()
+                                } else {
+                                    nearbyPermissions.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                                        ),
+                                    )
+                                }
+                            },
+                            onRetry = state::retryDepartures,
+                            onOpenSaved = { state.tab(NextScreen.SAVED) },
+                            departuresFromCache = state.departuresFromCache,
+                            lastFetchedAt = state.lastDeparturesFetchedAt,
+                            homeStation = state.homeStation,
+                            onReturnToHome = state::returnToHomeStation,
+                            nearbyLocationInfo = state.nearbyLocationInfo,
+                            onRequestPreciseLocation = {
                                 nearbyPermissions.launch(
                                     arrayOf(
                                         Manifest.permission.ACCESS_FINE_LOCATION,
                                         Manifest.permission.ACCESS_COARSE_LOCATION,
                                     ),
                                 )
+                            },
+                            savedTripAlerts = savedTripAlerts,
+                        )
+                        NextScreen.PLAN -> PlannerScreen(
+                            origin = state.origin,
+                            destination = state.destination,
+                            originQuery = state.originQuery,
+                            destinationQuery = state.destinationQuery,
+                            originMatches = state.originMatches,
+                            destinationMatches = state.destinationMatches,
+                            onOriginQueryChange = { state.query(SignalState.Lookup.ORIGIN, it) },
+                            onClearOriginQuery = { state.clearQuery(SignalState.Lookup.ORIGIN) },
+                            onDestinationQueryChange = { state.query(SignalState.Lookup.DESTINATION, it) },
+                            onClearDestinationQuery = { state.clearQuery(SignalState.Lookup.DESTINATION) },
+                            onSelectOrigin = { state.select(SignalState.Lookup.ORIGIN, it) },
+                            onSelectDestination = { state.select(SignalState.Lookup.DESTINATION, it) },
+                            onSwap = state::swap,
+                            onPlan = { state.plan() },
+                            isLoading = state.journeyLoading,
+                            error = state.journeyError,
+                            departureDate = state.departureDate,
+                            departureTime = state.departureTime,
+                            arriveBy = state.arriveBy,
+                            onScheduleChange = state::schedule,
+                            onSeftonLive = { state.trackSeftonShortcut() },
+                            isCommuteSaved = state.isCommuteSaved(state.origin, state.destination),
+                            onSaveCommute = saveCurrentCommute,
+                        )
+                        NextScreen.RESULTS -> {
+                            val origin = state.origin
+                            val destination = state.destination
+                            if (origin != null && destination != null) {
+                                JourneyResultsScreen(
+                                    origin = origin,
+                                    destination = destination,
+                                    journeys = state.journeyResults,
+                                    isLoading = state.journeyLoading,
+                                    error = state.journeyError,
+                                    onOpenJourney = state::details,
+                                    onTrackJourney = state::track,
+                                    onEdit = state::back,
+                                    onRetry = state::retryJourneys,
+                                    isCommuteSaved = state.isCommuteSaved(origin, destination),
+                                    onSaveCommute = saveCurrentCommute,
+                                )
                             }
-                        },
-                        onRetry = state::retryDepartures,
-                        onOpenSaved = { state.tab(NextScreen.SAVED) },
-                    )
-                    NextScreen.PLAN -> PlannerScreen(
-                        origin = state.origin,
-                        destination = state.destination,
-                        originQuery = state.originQuery,
-                        destinationQuery = state.destinationQuery,
-                        originMatches = state.originMatches,
-                        destinationMatches = state.destinationMatches,
-                        onOriginQueryChange = { state.query(SignalState.Lookup.ORIGIN, it) },
-                        onClearOriginQuery = { state.clearQuery(SignalState.Lookup.ORIGIN) },
-                        onDestinationQueryChange = { state.query(SignalState.Lookup.DESTINATION, it) },
-                        onClearDestinationQuery = { state.clearQuery(SignalState.Lookup.DESTINATION) },
-                        onSelectOrigin = { state.select(SignalState.Lookup.ORIGIN, it) },
-                        onSelectDestination = { state.select(SignalState.Lookup.DESTINATION, it) },
-                        onSwap = state::swap,
-                        onPlan = { state.plan() },
-                        isLoading = state.journeyLoading,
-                        error = state.journeyError,
-                        departureDate = state.departureDate,
-                        departureTime = state.departureTime,
-                        arriveBy = state.arriveBy,
-                        onScheduleChange = state::schedule,
-                        onSeftonLive = { state.trackSeftonShortcut() },
-                    )
-                    NextScreen.RESULTS -> {
-                        val origin = state.origin
-                        val destination = state.destination
-                        if (origin != null && destination != null) {
-                            JourneyResultsScreen(
-                                origin = origin,
-                                destination = destination,
-                                journeys = state.journeyResults,
-                                isLoading = state.journeyLoading,
-                                error = state.journeyError,
-                                onOpenJourney = state::details,
-                                onTrackJourney = state::track,
-                                onEdit = state::back,
-                                onRetry = state::retryJourneys,
+                        }
+                        NextScreen.LIVE -> if (state.trackedJourney == null && !state.overviewEnabled) {
+                            Column(
+                                Modifier.fillMaxSize().padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text("Live map", style = MaterialTheme.typography.headlineMedium)
+                                Text(
+                                    "Select a departure or planned trip to follow its vehicle on the map and track upcoming stops.",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Button(onClick = { state.tab(NextScreen.DEPARTURES) }) { Text("Find a departure") }
+                                OutlinedButton(onClick = state::enableOverview) { Text("Browse Sydney vehicles") }
+                            }
+                        } else Column(Modifier.fillMaxSize()) {
+                            state.vehicleError?.let {
+                                Text(
+                                    it,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
+                                )
+                            }
+                            LiveMapScreen(
+                                journey = state.trackedJourney,
+                                vehicles = state.vehicleSnapshot.vehicles,
+                                selected = state.selectedVehicle,
+                                filter = state.vehicleFilter,
+                                onFilterChange = state::filter,
+                                onVehicleSelect = state::choose,
+                                onTimetable = { state.showTimetable(state.trackedJourney?.calls?.firstOrNull()?.stop ?: state.station) },
+                                isDemo = state.isDemo,
+                                modifier = Modifier.weight(1f),
+                                isDark = isDark,
+                                focusedVehicle = state.focusedVehicle,
+                                onClearFocus = state::clearVehicleFocus,
+                                nearbyStops = state.nearbyMatches,
+                                currentStation = state.station.takeIf { it.id.isNotBlank() },
+                                onCameraIdle = state::onMapCameraIdle,
+                                mapViewport = state.mapViewport,
+                                snapshotFetchedAt = state.vehicleSnapshot.fetchedAt,
+                                unavailableFeeds = state.unavailableFeeds,
+                                vehicleError = state.vehicleError,
+                                onRetryVehicles = state::retryVehicles,
+                                onStopTracking = state::enableOverview,
+                                onDiagramModeChange = state::setDiagramMode,
+                                enrichmentError = state.enrichmentError,
+                                serviceLastRefreshedAt = state.serviceLastRefreshedAt,
+                                serviceRefreshError = state.serviceRefreshError,
                             )
                         }
-                    }
-                    NextScreen.LIVE -> if (state.trackedJourney == null && !state.overviewEnabled) {
-                        Column(
-                            Modifier.fillMaxSize().padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Text("Live map", style = MaterialTheme.typography.headlineMedium)
-                            Text(
-                                "Select a departure or planned trip to follow its vehicle on the map and track upcoming stops.",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Button(onClick = { state.tab(NextScreen.DEPARTURES) }) { Text("Find a departure") }
-                            OutlinedButton(onClick = state::enableOverview) { Text("Browse Sydney vehicles") }
-                        }
-                    } else Column(Modifier.fillMaxSize()) {
-                        state.vehicleError?.let {
-                            Text(
-                                it,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
+                        NextScreen.SERVICE -> state.service?.let { current ->
+                            ServiceDetailsScreen(
+                                journey = current,
+                                isSaved = state.isFavorite(current),
+                                onTrack = { state.track(current) },
+                                onSave = { state.favorite(current) },
+                                lastRefreshedAt = state.serviceLastRefreshedAt,
+                                refreshError = state.serviceRefreshError,
                             )
                         }
-                        LiveMapScreen(
-                            journey = state.trackedJourney,
-                            vehicles = state.vehicleSnapshot.vehicles,
-                            selected = state.selectedVehicle,
-                            filter = state.vehicleFilter,
-                            onFilterChange = state::filter,
-                            onVehicleSelect = state::choose,
-                            onTimetable = { state.showTimetable(state.trackedJourney?.calls?.firstOrNull()?.stop ?: state.station) },
-                            isDemo = state.isDemo,
-                            modifier = Modifier.weight(1f),
-                            isDark = isDark,
-                            focusedVehicle = state.focusedVehicle,
-                            onClearFocus = state::clearVehicleFocus,
-                            nearbyStops = state.nearbyMatches,
-                            currentStation = state.station.takeIf { it.id.isNotBlank() },
-                            onCameraIdle = state::onMapCameraIdle,
+                        NextScreen.SAVED -> SavedScreen(
+                            timetables = state.savedTimetables,
+                            journeys = state.favorites,
+                            onOpenTimetable = state::reopenTimetable,
+                            onOpenJourney = state::openFavorite,
+                            onRemoveTimetable = state::removeTimetable,
+                            onRemoveJourney = state::favorite,
                         )
-                    }
-                    NextScreen.SERVICE -> state.service?.let { current ->
-                        ServiceDetailsScreen(
-                            journey = current,
-                            isSaved = state.isFavorite(current),
-                            onTrack = { state.track(current) },
-                            onSave = { state.favorite(current) },
+                        NextScreen.TIMETABLE -> Column(Modifier.fillMaxSize()) {
+                            if (state.timetable.completeness == "capped") {
+                                Text(
+                                    "This timetable may omit later departures.",
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Box(Modifier.weight(1f)) {
+                                TimetableScreen(
+                                    timetable = state.timetable,
+                                    isLoading = state.timetableLoading,
+                                    error = state.timetableError,
+                                    onSelectDate = state::loadTimetable,
+                                    onOpenJourney = state::details,
+                                    onSave = { state.saveTimetable(state.timetable) },
+                                    onBack = state::back,
+                                    isOffline = state.timetableOffline,
+                                    onLoadLater = state::loadMoreTimetable,
+                                    onLoadEarlier = state::loadEarlierTimetable,
+                                    loadingMore = state.timetableLoadingMore,
+                                )
+                            }
+                        }
+                        NextScreen.ALERTS -> AlertsScreen(
+                            alerts = state.alerts,
+                            isLoading = state.alertsLoading,
+                            onRefresh = state::refreshAlerts,
+                            onBack = state::back,
+                            error = state.alertsError,
+                            savedTripAlertIds = savedTripAlertIds,
                         )
+                        NextScreen.SETTINGS -> SettingsScreen(
+                            preferences = state.preferences,
+                            onPreferencesChange = state::savePreferences,
+                            onAbout = { state.open(NextScreen.ABOUT) },
+                            onSaved = { state.open(NextScreen.SAVED) },
+                            onReplayOnboarding = state::reopenOnboarding,
+                        )
+                        NextScreen.ABOUT -> AboutScreen(state::back)
                     }
-                    NextScreen.SAVED -> SavedScreen(
-                        timetables = state.savedTimetables,
-                        journeys = state.favorites,
-                        onOpenTimetable = state::reopenTimetable,
-                        onOpenJourney = state::details,
-                        onRemoveTimetable = state::removeTimetable,
-                        onRemoveJourney = state::favorite,
-                    )
-                    NextScreen.TIMETABLE -> Column(Modifier.fillMaxSize()) {
-                        if (state.timetable.completeness == "capped") {
-                            Text(
-                                "This timetable may omit later departures.",
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Box(Modifier.weight(1f)) {
-                            TimetableScreen(
-                                timetable = state.timetable,
-                                isLoading = state.timetableLoading,
-                                error = state.timetableError,
-                                onSelectDate = state::loadTimetable,
-                                onOpenJourney = state::details,
-                                onSave = { state.saveTimetable(state.timetable) },
-                                onBack = state::back,
-                                isOffline = state.timetableOffline,
-                            )
-                        }
-                    }
-                    NextScreen.ALERTS -> AlertsScreen(
-                        alerts = state.alerts,
-                        isLoading = state.alertsLoading,
-                        onRefresh = state::refreshAlerts,
-                        onBack = state::back,
-                        error = state.alertsError,
-                    )
-                    NextScreen.SETTINGS -> SettingsScreen(
-                        preferences = state.preferences,
-                        onPreferencesChange = state::savePreferences,
-                        onAbout = { state.open(NextScreen.ABOUT) },
-                        onSaved = { state.open(NextScreen.SAVED) },
-                        onReplayOnboarding = state::reopenOnboarding,
-                    )
-                    NextScreen.ABOUT -> AboutScreen(state::back)
                 }
             }
         }

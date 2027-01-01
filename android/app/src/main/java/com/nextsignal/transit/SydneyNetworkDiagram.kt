@@ -519,6 +519,43 @@ internal fun SydneyNetworkDiagram(
 // Focused End-to-End Journey Corridor Diagram (ONLY the journey's stops & legs)
 // -----------------------------------------------------------------------------
 
+internal data class CorridorApproachStatus(
+    val locationLabel: String,
+    val badgeLabel: String,
+    val footerLabel: String,
+    val isLive: Boolean,
+)
+
+internal fun corridorApproachStatus(
+    vehicle: Vehicle?,
+    calls: List<Call>,
+    activeIdx: Int?,
+    fresh: Boolean,
+): CorridorApproachStatus? {
+    if (vehicle == null || activeIdx != null) return null
+    val rawLoc = cleanVehicleLocation(vehicle, calls)
+        .removePrefix("Near ")
+        .trim()
+    val locationLabel = sanitizeRiderText(rawLoc).ifBlank {
+        if (fresh) "En route" else "Position unknown"
+    }
+    return if (fresh) {
+        CorridorApproachStatus(
+            locationLabel = locationLabel,
+            badgeLabel = "Approaching",
+            footerLabel = "Live",
+            isLive = true,
+        )
+    } else {
+        CorridorApproachStatus(
+            locationLabel = locationLabel,
+            badgeLabel = "Last seen",
+            footerLabel = "Position stale",
+            isLive = false,
+        )
+    }
+}
+
 @Composable
 internal fun JourneyCorridorDiagram(
     journey: Journey,
@@ -527,6 +564,7 @@ internal fun JourneyCorridorDiagram(
     reportedStopIndex: Int?,
     isDark: Boolean,
     modifier: Modifier = Modifier,
+    fresh: Boolean = true,
 ) {
     val calls = journey.calls
     val bg = if (isDark) Color(0xFF14161A) else Color(0xFFF6F6F2)
@@ -584,11 +622,11 @@ internal fun JourneyCorridorDiagram(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Live "Approaching from <location>" chip before the boarding stop when GPS is outside calls[0..n]
-            if (vehicle != null && activeIdx == null) {
-                val approachLoc = cleanVehicleLocation(vehicle, calls)
-                    .removePrefix("Near ")
-                    .ifBlank { "En route" }
+            // "Approaching" (live) or "Last seen" (stale) chip before the boarding stop when GPS is outside calls[0..n]
+            val approachStatus = corridorApproachStatus(vehicle, calls, activeIdx, fresh)
+            if (approachStatus != null) {
+                val statusColor = if (approachStatus.isLive) Color(0xFF1E9E5A) else Color(0xFFD97706)
+                val dotColor = if (approachStatus.isLive) trackColorDefault else Color(0xFFD97706)
                 Column(
                     modifier = Modifier.size(width = 112.dp, height = 148.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -599,9 +637,9 @@ internal fun JourneyCorridorDiagram(
                         contentAlignment = Alignment.BottomCenter,
                     ) {
                         Text(
-                            approachLoc,
+                            approachStatus.locationLabel,
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = trackColorDefault,
+                            color = dotColor,
                             maxLines = 2,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             overflow = TextOverflow.Ellipsis,
@@ -612,10 +650,10 @@ internal fun JourneyCorridorDiagram(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            "Approaching",
+                            approachStatus.badgeLabel,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFF1E9E5A),
+                            color = statusColor,
                             maxLines = 1,
                         )
                     }
@@ -629,15 +667,17 @@ internal fun JourneyCorridorDiagram(
                                 Modifier
                                     .weight(1f)
                                     .size(height = 4.dp, width = 1.dp)
-                                    .background(trackColorDefault.copy(alpha = 0.55f), RoundedCornerShape(2.dp)),
+                                    .background(dotColor.copy(alpha = 0.55f), RoundedCornerShape(2.dp)),
                             )
                         }
-                        Box(
-                            Modifier
-                                .size((18f * pulse).dp)
-                                .clip(CircleShape)
-                                .background(trackColorDefault.copy(alpha = (1.45f - pulse).coerceIn(0f, 0.45f))),
-                        )
+                        if (approachStatus.isLive) {
+                            Box(
+                                Modifier
+                                    .size((18f * pulse).dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor.copy(alpha = (1.45f - pulse).coerceIn(0f, 0.45f))),
+                            )
+                        }
                         Box(
                             Modifier
                                 .size(14.dp)
@@ -645,7 +685,7 @@ internal fun JourneyCorridorDiagram(
                                 .background(Color.White)
                                 .padding(2.5.dp),
                         ) {
-                            Box(Modifier.fillMaxSize().clip(CircleShape).background(trackColorDefault))
+                            Box(Modifier.fillMaxSize().clip(CircleShape).background(dotColor))
                         }
                     }
                     Box(
@@ -653,10 +693,10 @@ internal fun JourneyCorridorDiagram(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            "Live",
+                            approachStatus.footerLabel,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFF1E9E5A),
+                            color = if (approachStatus.isLive) statusColor else mutedInk,
                             maxLines = 1,
                         )
                     }
@@ -682,8 +722,9 @@ internal fun JourneyCorridorDiagram(
                         fallback = trackColorDefault,
                     )
                 } else segColor
-                val shortName = cleanRiderLabel(call.stop.name.substringBefore(','))
+                val shortName = cleanRiderLabel(call.stop.name.substringBefore(','), "Stop")
                     .replace(Regex("\\s+Station$", RegexOption.IGNORE_CASE), "")
+                    .ifBlank { "Stop" }
                 val timeStr = call.time?.let { riderTime(it, twelve) }.orEmpty()
                 val platLabel = formatPlatform(call.platform, call.mode?.name ?: journey.mode.name)
 
@@ -754,7 +795,7 @@ internal fun JourneyCorridorDiagram(
                                     ),
                             )
                         }
-                        if (isCurrent && vehicle != null) {
+                        if (isCurrent && vehicle != null && fresh) {
                             Box(
                                 Modifier
                                     .size((18f * pulse).dp)

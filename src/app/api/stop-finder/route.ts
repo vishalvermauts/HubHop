@@ -154,7 +154,9 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  // Live TfNSW API
+  // Live TfNSW API (single 5500ms total budget across initial request + fallback retries)
+  const budgetDeadline = Date.now() + 5500;
+  const remainingMs = () => budgetDeadline - Date.now();
   try {
     const url = new URL(TFNSW_STOP_FINDER);
     url.searchParams.set("outputFormat", "rapidJSON");
@@ -164,7 +166,8 @@ export async function GET(request: NextRequest) {
     url.searchParams.set("name_sf", query);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    const initialTimeoutMs = Math.min(4000, Math.max(100, remainingMs()));
+    const timeoutId = setTimeout(() => controller.abort(), initialTimeoutMs);
     let res: Response;
     try {
       res = await fetch(url.toString(), {
@@ -208,6 +211,8 @@ export async function GET(request: NextRequest) {
         (t): t is string => Boolean(t),
       );
       for (const term of retryTerms) {
+        const rem = remainingMs();
+        if (rem < 800) break;
         const retryUrl = new URL(TFNSW_STOP_FINDER);
         retryUrl.searchParams.set("outputFormat", "rapidJSON");
         retryUrl.searchParams.set("coordOutputFormat", "EPSG:4326");
@@ -215,7 +220,7 @@ export async function GET(request: NextRequest) {
         retryUrl.searchParams.set("version", "10.2.1.42");
         retryUrl.searchParams.set("name_sf", term);
         const retryCtrl = new AbortController();
-        const retryTimer = setTimeout(() => retryCtrl.abort(), 6000);
+        const retryTimer = setTimeout(() => retryCtrl.abort(), Math.min(rem, 4000));
         try {
           const retryRes = await fetch(retryUrl.toString(), {
             headers: {

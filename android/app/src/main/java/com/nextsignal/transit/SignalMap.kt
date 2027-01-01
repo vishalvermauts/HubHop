@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,9 +35,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -45,6 +48,8 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -79,8 +84,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import org.maplibre.android.MapLibre
 import org.maplibre.android.annotations.IconFactory
+import org.maplibre.android.annotations.Marker
 import org.maplibre.android.annotations.MarkerOptions
+import org.maplibre.android.annotations.Polyline
 import org.maplibre.android.annotations.PolylineOptions
+import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.geometry.LatLngBounds
@@ -98,15 +106,81 @@ private val RAW_CODE_REGEX = Regex(
 private val TRAILING_STATION_REGEX = Regex("\\s+Station$", RegexOption.IGNORE_CASE)
 private val DARK_MODE_FALLBACK_LINE_COLOR = Color(0xFFE5E7EB)
 
-private data class MapRenderSignature(
+private data class RouteRenderSignature(
     val callsKey: List<String>,
+    val pathSize: Int,
     val activeIndex: Int?,
     val animate: Boolean,
     val isDark: Boolean,
-    val vehiclesKey: List<String>,
     val stopsKey: List<String>,
     val defaultMode: String,
 )
+
+internal data class IndexedStopPoint(
+    val call: Call,
+    val originalIndex: Int,
+    val lat: Double,
+    val lon: Double,
+)
+
+internal fun validStopPointsWithCalls(calls: List<Call>): List<IndexedStopPoint> =
+    calls.mapIndexedNotNull { index, call ->
+        val lat = call.stop.lat
+        val lon = call.stop.lon
+        if (lat != null && lon != null && lat.isFinite() && lon.isFinite() &&
+            lat in -90.0..90.0 && lon in -180.0..180.0
+        ) {
+            IndexedStopPoint(call = call, originalIndex = index, lat = lat, lon = lon)
+        } else {
+            null
+        }
+    }
+
+internal fun isVehicleFresh(observedAt: Long?, nowMs: Long = System.currentTimeMillis()): Boolean =
+    observedAt != null && (nowMs - observedAt) <= 90_000L
+
+internal fun formatFeedDisplayName(feedKey: String): String? {
+    val normalized = feedKey.trim().lowercase()
+    if (normalized.isEmpty()) return null
+    return when {
+        normalized == "lightrail_iw" || normalized == "lightrail/innerwest" -> "L1 Inner West"
+        normalized == "lightrail_cbd" || normalized == "lightrail_cbdse" || normalized == "lightrail/cbdandse" -> "L2/L3 CBD & South East"
+        normalized == "lightrail_parra" || normalized == "lightrail_p" || normalized == "lightrail/parramatta" -> "L4 Parramatta"
+        normalized.startsWith("lightrail") -> "Light Rail"
+        normalized == "sydneytrains" || normalized == "trains" -> "Sydney Trains"
+        normalized == "metro" -> "Sydney Metro"
+        normalized == "ferries" -> "Sydney Ferries"
+        normalized == "buses" -> "Sydney Buses"
+        else -> {
+            val cleaned = sanitizeRiderText(feedKey.replace('_', ' ').replace('/', ' '))
+            cleaned.takeIf { it.isNotBlank() && it.any(Char::isLetter) }
+        }
+    }
+}
+
+internal fun formatUnavailableFeedsNotice(unavailableFeeds: List<String>): String? {
+    val names = unavailableFeeds.mapNotNull(::formatFeedDisplayName).distinct()
+    if (names.isEmpty()) return null
+    return if (names.size == 1) {
+        "${names.first()} live positions are currently unavailable"
+    } else {
+        "Live positions currently unavailable for: ${names.joinToString(", ")}"
+    }
+}
+
+internal fun isModeAffectedByFeeds(mode: VehicleMode, unavailableFeeds: List<String>): Boolean {
+    if (unavailableFeeds.isEmpty()) return false
+    return unavailableFeeds.any { feed ->
+        val norm = feed.trim().lowercase()
+        when (mode) {
+            VehicleMode.LIGHT_RAIL -> norm.startsWith("lightrail")
+            VehicleMode.TRAIN -> norm == "sydneytrains" || norm == "trains"
+            VehicleMode.METRO -> norm == "metro"
+            VehicleMode.FERRY -> norm == "ferries"
+            VehicleMode.BUS -> norm == "buses"
+        }
+    }
+}
 
 internal fun resolveRouteLineColor(line: String?, mode: String, isDark: Boolean, fallback: Color): Color {
     val raw = line?.let { officialLineColors(it, mode).first } ?: fallback
@@ -132,18 +206,55 @@ fun LiveMapScreen(
     currentStation: Stop? = null,
     onCameraIdle: (Double, Double, Double, Double, Double) -> Unit = { _, _, _, _, _ -> },
     mapViewport: MapViewport? = null,
+    snapshotFetchedAt: Long? = null,
+    unavailableFeeds: List<String> = emptyList(),
+    vehicleError: String? = null,
+    onRetryVehicles: () -> Unit = {},
+    onStopTracking: () -> Unit = {},
+    onDiagramModeChange: (Boolean) -> Unit = {},
+    enrichmentError: String? = null,
+    serviceLastRefreshedAt: Long? = null,
+    serviceRefreshError: String? = null,
 ) {
     var localViewport by remember { mutableStateOf<MapViewport?>(null) }
     var networkDiagram by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val latestOnDiagramModeChange by rememberUpdatedState(onDiagramModeChange)
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(5_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    LaunchedEffect(networkDiagram) {
+        latestOnDiagramModeChange(networkDiagram)
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestOnDiagramModeChange(false) }
+    }
+    LaunchedEffect(currentStation?.id) {
+        if (mapViewport == null) {
+            localViewport = null
+        }
+    }
+
     val activeViewport = mapViewport ?: localViewport
     val routeCalls = journey?.calls.orEmpty()
     val visibleVehicles = remember(vehicles, filter) { vehicles.filter { filter == null || it.mode == filter } }
+    val diagramVehicles = remember(vehicles) {
+        vehicles.filter { it.mode == VehicleMode.TRAIN || it.mode == VehicleMode.METRO }
+    }
     val activeFocus = if (journey == null) focusedVehicle else null
-    val chosenVehicle = if (activeFocus != null) activeFocus else selected?.takeIf { it in visibleVehicles }
+    val chosenVehicle = when {
+        journey != null -> selected
+        activeFocus != null -> activeFocus
+        else -> selected?.takeIf { it in visibleVehicles }
+    }
     val mapVehicles = when {
         journey != null -> listOfNotNull(chosenVehicle)
         activeFocus != null -> listOf(activeFocus)
-        networkDiagram -> visibleVehicles.take(200)
+        networkDiagram -> diagramVehicles
         activeViewport != null -> visibleVehicles
             .filter {
                 it.lat in activeViewport.minLat..activeViewport.maxLat &&
@@ -154,19 +265,28 @@ fun LiveMapScreen(
             .filter { it.lat in -34.3..-33.4 && it.lon in 150.5..151.5 }
             .take(120)
     }
-    val listVehicles = if (mapVehicles.isEmpty() && journey == null && visibleVehicles.isNotEmpty()) {
+    val listVehicles = if (mapVehicles.isEmpty() && journey == null && visibleVehicles.isNotEmpty() && vehicleError == null) {
         visibleVehicles.take(20)
     } else mapVehicles
-    val reportedStopIndex = remember(journey, chosenVehicle, isDemo) {
-        matchCurrentStop(journey, chosenVehicle, isDemo)
+    val reportedStopIndex = remember(journey, chosenVehicle, isDemo, nowMs) {
+        matchCurrentStop(journey, chosenVehicle, isDemo, nowMs)
     }
-    val fresh = chosenVehicle?.observedAt?.let { System.currentTimeMillis() - it <= 90_000L } == true
+    val fresh = isVehicleFresh(chosenVehicle?.observedAt, nowMs)
     val estimatedSegment = remember(journey, chosenVehicle, fresh) {
         if (fresh && journey != null && chosenVehicle != null) estimateSegment(journey.calls, chosenVehicle) else null
     }
     val matchedStopIndex = reportedStopIndex ?: estimatedSegment
     val animate = remember { ValueAnimator.areAnimatorsEnabled() }
     val defaultMode = journey?.mode?.name?.lowercase() ?: filter?.name?.lowercase() ?: "train"
+    val unavailableNotice = remember(unavailableFeeds, journey) {
+        val notice = formatUnavailableFeedsNotice(unavailableFeeds)
+        when {
+            notice == null -> null
+            journey == null -> notice
+            isModeAffectedByFeeds(journey.mode, unavailableFeeds) -> notice
+            else -> null
+        }
+    }
 
     Column(
         modifier = modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -200,16 +320,21 @@ fun LiveMapScreen(
                             .replace(TRAILING_STATION_REGEX, "")
                             .ifBlank { fallbackLabel }
                         if (from.isBlank()) to else "$from → $to"
-                    } ?: cleanVehicleLocation(chosenVehicle, routeCalls).let { raw ->
-                        if (raw == "En route" && chosenVehicle != null) {
-                            when (chosenVehicle.mode) {
-                                VehicleMode.FERRY -> "Sydney Ferries"
-                                VehicleMode.LIGHT_RAIL -> "Light Rail"
-                                VehicleMode.METRO -> "Sydney Metro"
-                                VehicleMode.BUS -> chosenVehicle.route?.let { "Route $it" } ?: "Sydney Buses"
-                                VehicleMode.TRAIN -> chosenVehicle.route?.let { "$it Service" } ?: "Sydney Trains"
-                            }
-                        } else raw
+                    } ?: if (activeFocus == null && chosenVehicle == null) {
+                        "Live map"
+                    } else {
+                        cleanVehicleLocation(chosenVehicle, routeCalls).let { raw ->
+                            val cleanRoute = chosenVehicle?.route?.let(::sanitizeRiderText)?.takeIf { it.isNotBlank() }
+                            if (raw == "En route" && chosenVehicle != null) {
+                                when (chosenVehicle.mode) {
+                                    VehicleMode.FERRY -> "Sydney Ferries"
+                                    VehicleMode.LIGHT_RAIL -> "Light Rail"
+                                    VehicleMode.METRO -> "Sydney Metro"
+                                    VehicleMode.BUS -> cleanRoute?.let { "Route $it" } ?: "Sydney Buses"
+                                    VehicleMode.TRAIN -> cleanRoute?.let { "$it Service" } ?: "Sydney Trains"
+                                }
+                            } else raw
+                        }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -231,26 +356,56 @@ fun LiveMapScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        val snapshotFresh = isVehicleFresh(snapshotFetchedAt, nowMs)
                         val dotColor = when {
-                            isDemo || chosenVehicle == null -> MaterialTheme.colorScheme.outline
+                            isDemo -> MaterialTheme.colorScheme.outline
+                            journey == null && activeFocus == null && chosenVehicle == null -> when {
+                                snapshotFetchedAt != null && snapshotFresh && vehicleError == null -> Color(0xFF1E9E5A)
+                                snapshotFetchedAt != null -> Color(0xFFD97706)
+                                else -> MaterialTheme.colorScheme.outline
+                            }
+                            chosenVehicle == null -> MaterialTheme.colorScheme.outline
                             fresh -> Color(0xFF1E9E5A)
                             else -> Color(0xFFD97706)
                         }
+                        val statusText = when {
+                            isDemo -> "Demo data · illustrative locations"
+                            journey == null && activeFocus == null && chosenVehicle == null -> when {
+                                snapshotFetchedAt != null && snapshotFresh && vehicleError == null ->
+                                    "Live · updated ${ageText(snapshotFetchedAt, nowMs)} ago"
+                                snapshotFetchedAt != null ->
+                                    "Snapshot ${ageText(snapshotFetchedAt, nowMs)} ago"
+                                vehicleError != null -> "Positions unavailable"
+                                else -> "Sydney live network"
+                            }
+                            chosenVehicle == null -> buildString {
+                                append("Scheduled · live GPS pending")
+                                if (journey != null && serviceLastRefreshedAt != null && serviceRefreshError == null) {
+                                    append(" · checked ${ageText(serviceLastRefreshedAt, nowMs)} ago")
+                                }
+                            }
+                            !fresh -> "Last seen ${ageText(chosenVehicle.observedAt, nowMs)} ago"
+                            else -> "Live · updated ${ageText(chosenVehicle.observedAt, nowMs)} ago"
+                        }
+                        val statusColor = when {
+                            isDemo -> MaterialTheme.colorScheme.onSurfaceVariant
+                            journey == null && activeFocus == null && chosenVehicle == null -> when {
+                                snapshotFetchedAt != null && snapshotFresh && vehicleError == null -> Color(0xFF1E9E5A)
+                                snapshotFetchedAt != null -> Color(0xFFD97706)
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            chosenVehicle != null && fresh -> Color(0xFF1E9E5A)
+                            chosenVehicle != null && !fresh -> Color(0xFFD97706)
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                         Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
                         Text(
-                            when {
-                                isDemo -> "Demo data · illustrative locations"
-                                chosenVehicle == null -> "Scheduled · live GPS pending"
-                                !fresh -> "Last seen ${ageText(chosenVehicle.observedAt)} ago"
-                                else -> "Live · updated ${ageText(chosenVehicle.observedAt)} ago"
-                            },
+                            statusText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (!isDemo && chosenVehicle != null && fresh) {
-                                Color(0xFF1E9E5A)
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            color = statusColor,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         chosenVehicle?.occupancy?.takeIf { it.isNotBlank() && journey != null }?.let { occ ->
                             OccupancyBars(occ)
@@ -271,8 +426,46 @@ fun LiveMapScreen(
                 }
             }
 
+            if (unavailableNotice != null) {
+                Text(
+                    unavailableNotice,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFB45309),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFFD97706).copy(alpha = 0.12f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (journey != null) {
+                val trackedNote = listOfNotNull(
+                    serviceRefreshError?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
+                    enrichmentError?.let(::sanitizeRiderText)?.takeIf(String::isNotBlank),
+                ).joinToString(" · ")
+                if (trackedNote.isNotEmpty()) {
+                    Text(
+                        trackedNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFB45309),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFD97706).copy(alpha = 0.12f))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
             Row(
-                Modifier.padding(top = 6.dp),
+                Modifier.fillMaxWidth().padding(top = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -292,6 +485,21 @@ fun LiveMapScreen(
                         item { FilterPill("Ferries", filter == VehicleMode.FERRY) { onFilterChange(VehicleMode.FERRY) } }
                         item { FilterPill("Buses", filter == VehicleMode.BUS) { onFilterChange(VehicleMode.BUS) } }
                     }
+                } else {
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "Stop tracking",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                            .clickable(onClick = onStopTracking)
+                            .semantics { contentDescription = "Stop tracking and browse all vehicles" }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
                 }
             }
 
@@ -304,10 +512,11 @@ fun LiveMapScreen(
                         reportedStopIndex = reportedStopIndex,
                         isDark = isDark,
                         modifier = Modifier.fillMaxSize(),
+                        fresh = fresh,
                     )
                 } else if (networkDiagram) {
                     SydneyNetworkDiagram(
-                        vehicles = visibleVehicles,
+                        vehicles = diagramVehicles,
                         isDark = isDark,
                         trackedJourney = null,
                         modifier = Modifier.fillMaxSize(),
@@ -321,6 +530,7 @@ fun LiveMapScreen(
                         focusedVehicle = activeFocus,
                         nearbyStops = nearbyStops,
                         currentStation = currentStation,
+                        activeViewport = activeViewport,
                         defaultMode = defaultMode,
                         activeIndex = matchedStopIndex,
                         animate = animate && (fresh || isDemo),
@@ -345,28 +555,30 @@ fun LiveMapScreen(
                     Modifier.fillMaxWidth().padding(top = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val label = when (filter) {
-                        VehicleMode.TRAIN -> if (mapVehicles.size == 1) "train" else "trains"
-                        VehicleMode.METRO -> if (mapVehicles.size == 1) "metro" else "metro trains"
-                        VehicleMode.LIGHT_RAIL -> if (mapVehicles.size == 1) "light rail" else "light rail trams"
-                        VehicleMode.FERRY -> if (mapVehicles.size == 1) "ferry" else "ferries"
-                        VehicleMode.BUS -> if (mapVehicles.size == 1) "bus" else "buses"
-                        null -> if (mapVehicles.size == 1) "vehicle" else "vehicles"
+                    val shownCount = if (networkDiagram) diagramVehicles.size else mapVehicles.size
+                    val label = when {
+                        networkDiagram -> if (shownCount == 1) "train or metro" else "trains & metros"
+                        filter == VehicleMode.TRAIN -> if (shownCount == 1) "train" else "trains"
+                        filter == VehicleMode.METRO -> if (shownCount == 1) "metro" else "metro trains"
+                        filter == VehicleMode.LIGHT_RAIL -> if (shownCount == 1) "light rail" else "light rail trams"
+                        filter == VehicleMode.FERRY -> if (shownCount == 1) "ferry" else "ferries"
+                        filter == VehicleMode.BUS -> if (shownCount == 1) "bus" else "buses"
+                        else -> if (shownCount == 1) "vehicle" else "vehicles"
                     }
                     Text(
-                        if (mapVehicles.isEmpty() && listVehicles.isNotEmpty()) "${visibleVehicles.size} live across Sydney"
-                        else "${mapVehicles.size} $label shown",
+                        if (!networkDiagram && mapVehicles.isEmpty() && listVehicles.isNotEmpty()) "${visibleVehicles.size} live across Sydney"
+                        else "$shownCount $label shown",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    if (visibleVehicles.size > mapVehicles.size) {
+                    if (!networkDiagram && visibleVehicles.size > mapVehicles.size) {
                         Text(
                             if (activeViewport == null) "Sydney area" else "In map area",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    } else if (mapVehicles.isNotEmpty()) {
+                    } else if (shownCount > 0) {
                         Text(
                             "Updates every 15s",
                             style = MaterialTheme.typography.labelSmall,
@@ -380,6 +592,7 @@ fun LiveMapScreen(
         if (journey == null && activeFocus != null) {
             FocusedVehicleCard(
                 vehicle = activeFocus,
+                nowMs = nowMs,
                 onClearFocus = onClearFocus,
             )
         } else if (journey == null) {
@@ -399,7 +612,48 @@ fun LiveMapScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (listVehicles.isEmpty()) {
+            if (listVehicles.isEmpty() && vehicleError != null) {
+                val safeError = sanitizeRiderText(vehicleError).ifBlank {
+                    "Live vehicle positions could not be loaded right now."
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.75f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "Live vehicles unavailable",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            safeError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Button(
+                            onClick = onRetryVehicles,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("Retry", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            } else if (listVehicles.isEmpty()) {
                 val emptyTitle = when (filter) {
                     VehicleMode.TRAIN -> "No live trains in this map area"
                     VehicleMode.BUS -> "No live buses in this map area"
@@ -466,13 +720,14 @@ fun LiveMapScreen(
                             ModeBadge(v.route ?: if (v.mode == VehicleMode.BUS) "Bus" else "Train", v.mode.name)
                             Column(Modifier.weight(1f)) {
                                 val cleanLoc = cleanVehicleLocation(v, emptyList())
-                                val rowTitle = if (cleanLoc == "En route" && !v.route.isNullOrBlank()) {
+                                val cleanRoute = v.route?.let(::sanitizeRiderText)?.takeIf { it.isNotBlank() }
+                                val rowTitle = if (cleanLoc == "En route" && cleanRoute != null) {
                                     when (v.mode) {
-                                        VehicleMode.BUS -> "Route ${v.route}"
-                                        VehicleMode.FERRY -> "Ferry ${v.route}"
-                                        VehicleMode.METRO -> "Metro ${v.route}"
-                                        VehicleMode.LIGHT_RAIL -> "Light Rail ${v.route}"
-                                        VehicleMode.TRAIN -> "${v.route} Service"
+                                        VehicleMode.BUS -> "Route $cleanRoute"
+                                        VehicleMode.FERRY -> "Ferry $cleanRoute"
+                                        VehicleMode.METRO -> "Metro $cleanRoute"
+                                        VehicleMode.LIGHT_RAIL -> "Light Rail $cleanRoute"
+                                        VehicleMode.TRAIN -> "$cleanRoute Service"
                                     }
                                 } else cleanLoc
                                 Text(
@@ -489,7 +744,7 @@ fun LiveMapScreen(
                                         VehicleMode.LIGHT_RAIL -> "Light Rail"
                                         VehicleMode.FERRY -> "Sydney Ferries"
                                         VehicleMode.TRAIN -> "Sydney Trains"
-                                    }} · ${ageText(v.observedAt)} ago",
+                                    }} · ${ageText(v.observedAt, nowMs)} ago",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -516,8 +771,9 @@ fun LiveMapScreen(
                     val progressText = when {
                         routeCalls.isEmpty() -> "No stop list available for this departure"
                         matchedStopIndex != null && reportedStopIndex == null -> {
-                            val a = routeCalls[matchedStopIndex].stop.name.substringBefore(',')
-                            val b = routeCalls.getOrNull(matchedStopIndex + 1)?.stop?.name?.substringBefore(',') ?: a
+                            val a = cleanRiderLabel(routeCalls[matchedStopIndex].stop.name.substringBefore(','), "Stop")
+                            val b = routeCalls.getOrNull(matchedStopIndex + 1)?.stop?.name?.substringBefore(',')
+                                ?.let { cleanRiderLabel(it, a) } ?: a
                             "Between $a and $b"
                         }
                         matchedStopIndex != null -> "${matchedStopIndex + 1} of ${routeCalls.size} · last reported stop"
@@ -549,9 +805,10 @@ fun LiveMapScreen(
 @Composable
 private fun FocusedVehicleCard(
     vehicle: Vehicle,
+    nowMs: Long,
     onClearFocus: () -> Unit,
 ) {
-    val fresh = vehicle.observedAt?.let { System.currentTimeMillis() - it <= 90_000L } == true
+    val fresh = isVehicleFresh(vehicle.observedAt, nowMs)
     Column(
         Modifier
             .fillMaxWidth()
@@ -576,9 +833,10 @@ private fun FocusedVehicleCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    "updated ${ageText(vehicle.observedAt)} ago",
+                    if (fresh) "Live · updated ${ageText(vehicle.observedAt, nowMs)} ago"
+                    else "Last seen ${ageText(vehicle.observedAt, nowMs)} ago",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (fresh) Color(0xFF1E9E5A) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (fresh) Color(0xFF1E9E5A) else Color(0xFFD97706),
                 )
             }
             vehicle.occupancy?.takeIf { it.isNotBlank() }?.let { OccupancyBars(it) }
@@ -678,6 +936,7 @@ private fun GeographicMap(
     focusedVehicle: Vehicle?,
     nearbyStops: List<Stop>,
     currentStation: Stop?,
+    activeViewport: MapViewport?,
     defaultMode: String,
     activeIndex: Int?,
     animate: Boolean,
@@ -718,13 +977,30 @@ private fun GeographicMap(
     var appliedStyleUrl by remember { mutableStateOf<String?>(null) }
     var waiting by remember { mutableStateOf(true) }
     var markers by remember { mutableStateOf<Map<Long, Vehicle>>(emptyMap()) }
+    val routePolylines = remember { mutableListOf<Polyline>() }
+    val stopMarkers = remember { mutableListOf<Marker>() }
+    val vehicleMarkersByKey = remember { mutableMapOf<String, Pair<Marker, Vehicle>>() }
     var previousReport by remember { mutableStateOf<Vehicle?>(null) }
-    var lastRenderedSignature by remember { mutableStateOf<MapRenderSignature?>(null) }
+    var lastRouteSignature by remember { mutableStateOf<RouteRenderSignature?>(null) }
+    var lastVehiclesSignature by remember { mutableStateOf<List<String>?>(null) }
     var centeredOverviewKey by remember { mutableStateOf<String?>(null) }
+    var restoredViewportOnce by remember { mutableStateOf(false) }
+    var wasFocused by remember { mutableStateOf(focusedVehicle != null) }
+
+    val trackedKey = remember(calls) {
+        if (calls.size >= 2) "${calls.firstOrNull()?.stop?.id}:${calls.lastOrNull()?.stop?.id}:${calls.size}" else ""
+    }
+    var userPannedFocused by remember(focusedVehicle?.id, focusedVehicle?.source) { mutableStateOf(false) }
+    var userPannedTracked by remember(trackedKey) { mutableStateOf(false) }
+    var fittedKey by remember { mutableStateOf<String?>(null) }
+    var fittedWithVehicleForKey by remember { mutableStateOf<String?>(null) }
+    var recentreNonce by remember { mutableIntStateOf(0) }
 
     val latestOnCameraIdle by rememberUpdatedState(onCameraIdle)
     val latestStyleReady by rememberUpdatedState(styleReady)
     val latestOnVehicleSelect by rememberUpdatedState(onVehicleSelect)
+    val latestFocusedVehicle by rememberUpdatedState(focusedVehicle)
+    val latestCallsSize by rememberUpdatedState(calls.size)
 
     DisposableEffect(mapView, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -750,7 +1026,12 @@ private fun GeographicMap(
         if (appliedStyleUrl != styleUrl) {
             styleReady = false
             waiting = true
-            lastRenderedSignature = null
+            routePolylines.clear()
+            stopMarkers.clear()
+            vehicleMarkersByKey.clear()
+            markers = emptyMap()
+            lastRouteSignature = null
+            lastVehiclesSignature = null
             appliedStyleUrl = styleUrl
             ready.setStyle(styleUrl) { styleReady = true }
         }
@@ -763,45 +1044,107 @@ private fun GeographicMap(
         }
     }
 
-    // Fit camera only when tracked journey, focused vehicle, or overview entry station changes (never on polls)
+    LaunchedEffect(trackedKey) {
+        if (trackedKey.isEmpty()) {
+            fittedKey = null
+            fittedWithVehicleForKey = null
+        } else if (fittedKey != trackedKey) {
+            fittedWithVehicleForKey = null
+        }
+    }
+
     LaunchedEffect(
-        calls.firstOrNull()?.stop?.id,
-        calls.lastOrNull()?.stop?.id,
+        trackedKey,
         focusedVehicle?.id,
         focusedVehicle?.source,
+        focusedVehicle?.lat,
+        focusedVehicle?.lon,
+        userPannedFocused,
+        userPannedTracked,
+        recentreNonce,
+        vehicles.size,
         currentStation?.id,
         styleReady,
     ) {
         val ready = map ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
         if (focusedVehicle != null && calls.isEmpty()) {
+            wasFocused = true
             centeredOverviewKey = null
-            ready.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(LatLng(focusedVehicle.lat, focusedVehicle.lon), 13.5),
-                450,
-            )
+            if (!userPannedFocused) {
+                val targetZoom = max(ready.cameraPosition.zoom, 13.5)
+                val camPos = CameraPosition.Builder()
+                    .target(LatLng(focusedVehicle.lat, focusedVehicle.lon))
+                    .zoom(targetZoom)
+                    .bearing(0.0)
+                    .tilt(0.0)
+                    .build()
+                ready.animateCamera(CameraUpdateFactory.newCameraPosition(camPos), 450)
+            }
             return@LaunchedEffect
         }
-        val stops = calls.mapNotNull { call ->
-            val lat = call.stop.lat
-            val lon = call.stop.lon
-            if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) LatLng(lat, lon) else null
+        val returningFromFocus = wasFocused && focusedVehicle == null
+        if (focusedVehicle == null) {
+            wasFocused = false
         }
-        if (stops.size >= 2) {
+        val stopPoints = validStopPointsWithCalls(calls)
+        if (stopPoints.size >= 2) {
             centeredOverviewKey = null
-            val points = stops + vehicles.map { LatLng(it.lat, it.lon) }
-            val bounds = LatLngBounds.Builder().includes(points).build()
-            runCatching { ready.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120, 64, 64, 140)) }
+            val validVehicles = vehicles.filter { it.lat in -90.0..90.0 && it.lon in -180.0..180.0 }
+            val hasVehicles = validVehicles.isNotEmpty()
+            val needsInitialFit = fittedKey != trackedKey
+            val needsVehicleRefit = hasVehicles && fittedWithVehicleForKey != trackedKey
+            if (!userPannedTracked && (needsInitialFit || needsVehicleRefit)) {
+                val points = stopPoints.map { LatLng(it.lat, it.lon) } + validVehicles.map { LatLng(it.lat, it.lon) }
+                val bounds = LatLngBounds.Builder().includes(points).build()
+                val northReset = CameraPosition.Builder(ready.cameraPosition)
+                    .bearing(0.0)
+                    .tilt(0.0)
+                    .build()
+                ready.moveCamera(CameraUpdateFactory.newCameraPosition(northReset))
+                runCatching { ready.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120, 64, 64, 140)) }
+                fittedKey = trackedKey
+                if (hasVehicles) {
+                    fittedWithVehicleForKey = trackedKey
+                }
+            }
             return@LaunchedEffect
         }
         val overviewKey = currentStation?.id ?: "sydney"
-        if (centeredOverviewKey != overviewKey) {
+        if (returningFromFocus && activeViewport != null) {
+            restoredViewportOnce = true
+            centeredOverviewKey = overviewKey
+            val camPos = CameraPosition.Builder()
+                .target(LatLng(activeViewport.centerLat, activeViewport.centerLon))
+                .zoom(activeViewport.zoom)
+                .bearing(0.0)
+                .tilt(0.0)
+                .build()
+            ready.moveCamera(CameraUpdateFactory.newCameraPosition(camPos))
+        } else if (!restoredViewportOnce && activeViewport != null) {
+            restoredViewportOnce = true
+            centeredOverviewKey = overviewKey
+            val camPos = CameraPosition.Builder()
+                .target(LatLng(activeViewport.centerLat, activeViewport.centerLon))
+                .zoom(activeViewport.zoom)
+                .bearing(0.0)
+                .tilt(0.0)
+                .build()
+            ready.moveCamera(CameraUpdateFactory.newCameraPosition(camPos))
+        } else if (centeredOverviewKey != overviewKey && activeViewport == null) {
+            restoredViewportOnce = true
             centeredOverviewKey = overviewKey
             val anchor = currentStation?.takeIf { it.lat != null && it.lon != null }
                 ?: nearbyStops.firstOrNull { it.lat != null && it.lon != null }
             val target = if (anchor != null) LatLng(anchor.lat!!, anchor.lon!!) else LatLng(-33.8688, 151.2093)
             val zoom = if (anchor != null) 12.6 else 11.5
-            ready.moveCamera(CameraUpdateFactory.newLatLngZoom(target, zoom))
+            val camPos = CameraPosition.Builder()
+                .target(target)
+                .zoom(zoom)
+                .bearing(0.0)
+                .tilt(0.0)
+                .build()
+            ready.moveCamera(CameraUpdateFactory.newCameraPosition(camPos))
         }
     }
 
@@ -812,7 +1155,19 @@ private fun GeographicMap(
                 mapView.apply {
                     getMapAsync { ready ->
                         ready.uiSettings.isLogoEnabled = false
-                        ready.uiSettings.isCompassEnabled = false
+                        ready.uiSettings.isCompassEnabled = true
+                        ready.uiSettings.isRotateGesturesEnabled = false
+                        ready.uiSettings.isTiltGesturesEnabled = false
+                        ready.addOnCameraMoveStartedListener { reason ->
+                            if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                                if (latestFocusedVehicle != null) {
+                                    userPannedFocused = true
+                                }
+                                if (latestCallsSize >= 2) {
+                                    userPannedTracked = true
+                                }
+                            }
+                        }
                         ready.addOnCameraIdleListener {
                             if (!latestStyleReady) return@addOnCameraIdleListener
                             val bounds = ready.projection.visibleRegion.latLngBounds
@@ -853,6 +1208,36 @@ private fun GeographicMap(
                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
             )
         }
+        val showRecentre = (focusedVehicle != null && userPannedFocused) || (calls.size >= 2 && userPannedTracked) || calls.size >= 2
+        if (showRecentre && styleReady) {
+            Surface(
+                onClick = {
+                    if (focusedVehicle != null && calls.isEmpty()) {
+                        userPannedFocused = false
+                    } else {
+                        userPannedTracked = false
+                        fittedKey = null
+                        fittedWithVehicleForKey = null
+                    }
+                    recentreNonce += 1
+                },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+            ) {
+                Text(
+                    "Recentre",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+        }
     }
 
     val overviewStops = remember(calls, nearbyStops, currentStation) {
@@ -877,135 +1262,174 @@ private fun GeographicMap(
         val ready = map ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
 
-        val signature = MapRenderSignature(
-            callsKey = calls.map { "${it.stop.id}:${it.line}:${it.mode}" } + listOf("path:${path.size}"),
+        val routeSignature = RouteRenderSignature(
+            callsKey = calls.map { "${it.stop.id}:${it.line}:${it.mode}" },
+            pathSize = path.size,
             activeIndex = activeIndex,
             animate = animate,
             isDark = isDark,
-            vehiclesKey = vehicles.map { "${it.source}:${it.id}:${it.lat}:${it.lon}:${it.observedAt}:${it.mode}" },
             stopsKey = overviewStops.map { (stop, isCurrent) -> "${stop.id}:${stop.lat}:${stop.lon}:${stop.mode}:$isCurrent" },
             defaultMode = defaultMode,
         )
-        if (signature == lastRenderedSignature) return@LaunchedEffect
-        lastRenderedSignature = signature
+        if (routeSignature != lastRouteSignature) {
+            lastRouteSignature = routeSignature
+            routePolylines.forEach { runCatching { ready.removePolyline(it) } }
+            routePolylines.clear()
+            stopMarkers.forEach { runCatching { ready.removeMarker(it) } }
+            stopMarkers.clear()
 
-        ready.removeAnnotations()
-        val stops = calls.mapNotNull { call ->
-            val lat = call.stop.lat
-            val lon = call.stop.lon
-            if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) LatLng(lat, lon) else null
-        }
-        val trackPoints = path.mapNotNull { (lat, lon) ->
-            if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) LatLng(lat, lon) else null
-        }
-        val polylinePoints = if (trackPoints.size >= 2) trackPoints else stops
-        if (polylinePoints.size >= 2) {
-            val firstCall = calls.firstOrNull()
-            val routeMode = firstCall?.mode?.name?.lowercase() ?: defaultMode
-            val routeColor = resolveRouteLineColor(
-                line = firstCall?.line,
-                mode = routeMode,
-                isDark = isDark,
-                fallback = Color(0xFF345587),
-            ).toArgbCompat()
-            ready.addPolyline(PolylineOptions().addAll(polylinePoints).color(routeColor).width(4f))
-            if (animate && activeIndex != null && activeIndex in 0 until stops.lastIndex) {
-                val activeCall = calls.getOrNull(activeIndex)
-                val segColor = resolveRouteLineColor(
-                    line = activeCall?.line,
-                    mode = activeCall?.mode?.name?.lowercase() ?: routeMode,
-                    isDark = isDark,
-                    fallback = Color(0xFFF37021),
-                ).toArgbCompat()
-                ready.addPolyline(
-                    PolylineOptions()
-                        .add(stops[activeIndex], stops[activeIndex + 1])
-                        .color(segColor)
-                        .width(5f),
-                )
+            val stopPoints = validStopPointsWithCalls(calls)
+            val stopsLatLng = stopPoints.map { LatLng(it.lat, it.lon) }
+            val trackPoints = path.mapNotNull { (lat, lon) ->
+                if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) LatLng(lat, lon) else null
             }
-            val factory = IconFactory.getInstance(context)
-            val normalDot = factory.fromBitmap(stopDotBitmap(routeColor, false, density))
-            val activeDot = factory.fromBitmap(stopDotBitmap(routeColor, true, density))
-            stops.forEachIndexed { idx, point ->
-                val call = calls[idx]
-                val callMode = call.mode?.name?.lowercase() ?: routeMode
-                val dotColor = resolveRouteLineColor(
-                    line = call.line,
-                    mode = callMode,
+            val polylinePoints = if (trackPoints.size >= 2) trackPoints else stopsLatLng
+            if (polylinePoints.size >= 2) {
+                val firstCall = calls.firstOrNull()
+                val routeMode = firstCall?.mode?.name?.lowercase() ?: defaultMode
+                val routeColor = resolveRouteLineColor(
+                    line = firstCall?.line,
+                    mode = routeMode,
                     isDark = isDark,
                     fallback = Color(0xFF345587),
                 ).toArgbCompat()
-                val emphasize = idx == 0 || idx == stops.lastIndex || idx == activeIndex
-                val dotIcon = if (dotColor == routeColor) {
-                    if (emphasize) activeDot else normalDot
-                } else {
-                    factory.fromBitmap(stopDotBitmap(dotColor, emphasize, density))
+                routePolylines += ready.addPolyline(PolylineOptions().addAll(polylinePoints).color(routeColor).width(4f))
+                if (animate && activeIndex != null) {
+                    val activePos = stopPoints.indexOfFirst { it.originalIndex == activeIndex }
+                    if (activePos in 0 until stopPoints.lastIndex) {
+                        val activePoint = stopPoints[activePos]
+                        val nextPoint = stopPoints[activePos + 1]
+                        val segColor = resolveRouteLineColor(
+                            line = activePoint.call.line,
+                            mode = activePoint.call.mode?.name?.lowercase() ?: routeMode,
+                            isDark = isDark,
+                            fallback = Color(0xFFF37021),
+                        ).toArgbCompat()
+                        routePolylines += ready.addPolyline(
+                            PolylineOptions()
+                                .add(LatLng(activePoint.lat, activePoint.lon), LatLng(nextPoint.lat, nextPoint.lon))
+                                .color(segColor)
+                                .width(5f),
+                        )
+                    }
                 }
-                val cleanTitle = sanitizeRiderText(call.stop.name.substringBefore(',')).ifBlank { "Stop" }
-                ready.addMarker(
+                val factory = IconFactory.getInstance(context)
+                val normalDot = factory.fromBitmap(stopDotBitmap(routeColor, false, density))
+                val activeDot = factory.fromBitmap(stopDotBitmap(routeColor, true, density))
+                stopPoints.forEach { stopPoint ->
+                    val call = stopPoint.call
+                    val callMode = call.mode?.name?.lowercase() ?: routeMode
+                    val dotColor = resolveRouteLineColor(
+                        line = call.line,
+                        mode = callMode,
+                        isDark = isDark,
+                        fallback = Color(0xFF345587),
+                    ).toArgbCompat()
+                    val emphasize = stopPoint.originalIndex == 0 ||
+                        stopPoint.originalIndex == calls.lastIndex ||
+                        stopPoint.originalIndex == activeIndex
+                    val dotIcon = if (dotColor == routeColor) {
+                        if (emphasize) activeDot else normalDot
+                    } else {
+                        factory.fromBitmap(stopDotBitmap(dotColor, emphasize, density))
+                    }
+                    val cleanTitle = sanitizeRiderText(call.stop.name.substringBefore(',')).ifBlank { "Stop" }
+                    stopMarkers += ready.addMarker(
+                        MarkerOptions()
+                            .position(LatLng(stopPoint.lat, stopPoint.lon))
+                            .title(cleanTitle)
+                            .snippet(modeContentDescription(call.mode ?: parseModeStringOrNull(routeMode)))
+                            .icon(dotIcon),
+                    )
+                }
+            }
+
+            // Render distinct mode stop pins on overview map
+            overviewStops.forEach { (stop, isCurrent) ->
+                val lat = stop.lat ?: return@forEach
+                val lon = stop.lon ?: return@forEach
+                val stopMode = stopGlyphMode(stop) ?: VehicleMode.TRAIN
+                val icon = if (isCurrent) currentStopIcons.getValue(stopMode) else stopIcons.getValue(stopMode)
+                val cleanTitle = sanitizeRiderText(stop.name.substringBefore(',')).ifBlank { "Transit stop" }
+                val snippet = buildString {
+                    append(modeContentDescription(stopMode))
+                    stop.distanceMeters?.let { meters ->
+                        append(" · ")
+                        append(if (meters < 1000) "$meters m" else String.format(java.util.Locale.ROOT, "%.1f km", meters / 1000.0))
+                    }
+                }
+                stopMarkers += ready.addMarker(
                     MarkerOptions()
-                        .position(point)
+                        .position(LatLng(lat, lon))
                         .title(cleanTitle)
-                        .snippet(modeContentDescription(call.mode ?: parseModeStringOrNull(routeMode)))
-                        .icon(dotIcon),
+                        .snippet(snippet)
+                        .icon(icon),
                 )
             }
         }
 
-        // Render distinct mode stop pins on overview map
-        overviewStops.forEach { (stop, isCurrent) ->
-            val lat = stop.lat ?: return@forEach
-            val lon = stop.lon ?: return@forEach
-            val stopMode = stopGlyphMode(stop) ?: VehicleMode.TRAIN
-            val icon = if (isCurrent) currentStopIcons.getValue(stopMode) else stopIcons.getValue(stopMode)
-            val cleanTitle = sanitizeRiderText(stop.name.substringBefore(',')).ifBlank { "Transit stop" }
-            val snippet = buildString {
-                append(modeContentDescription(stopMode))
-                stop.distanceMeters?.let { meters ->
-                    append(" · ")
-                    append(if (meters < 1000) "$meters m" else String.format(java.util.Locale.ROOT, "%.1f km", meters / 1000.0))
+        val vehiclesSignature = vehicles.map { "${it.source}:${it.id}:${it.lat}:${it.lon}:${it.observedAt}:${it.mode}" }
+        if (vehiclesSignature != lastVehiclesSignature) {
+            lastVehiclesSignature = vehiclesSignature
+            val validVehicles = vehicles.filter { it.lat in -90.0..90.0 && it.lon in -180.0..180.0 }
+            val desiredByKey = validVehicles.associateBy { "${it.source}:${it.id}" }
+
+            val iterator = vehicleMarkersByKey.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.key !in desiredByKey) {
+                    runCatching { ready.removeMarker(entry.value.first) }
+                    iterator.remove()
                 }
             }
-            ready.addMarker(
-                MarkerOptions()
-                    .position(LatLng(lat, lon))
-                    .title(cleanTitle)
-                    .snippet(snippet)
-                    .icon(icon),
-            )
-        }
 
-        val oldReport = previousReport
-        val newReport = selected?.takeIf { calls.size > 1 && vehicles.size == 1 }
-        previousReport = newReport
-        val shouldGlide = animate && oldReport != null && newReport != null &&
-            oldReport.id == newReport.id && oldReport.tripId == newReport.tripId &&
-            (newReport.observedAt ?: 0L) > (oldReport.observedAt ?: Long.MAX_VALUE) &&
-            (oldReport.lat != newReport.lat || oldReport.lon != newReport.lon) &&
-            abs(oldReport.lat - newReport.lat) < .03 && abs(oldReport.lon - newReport.lon) < .03
-        var movingMarker: org.maplibre.android.annotations.Marker? = null
-        val lookup = mutableMapOf<Long, Vehicle>()
-        vehicles.filter { it.lat in -90.0..90.0 && it.lon in -180.0..180.0 }.forEach { vehicle ->
-            val position = if (shouldGlide && oldReport != null && vehicle == newReport) oldReport else vehicle
-            val marker = ready.addMarker(
-                MarkerOptions()
-                    .position(LatLng(position.lat, position.lon))
-                    .icon(vehicleIcons.getValue(vehicle.mode)),
-            )
-            if (shouldGlide && vehicle == newReport) movingMarker = marker
-            lookup[marker.id] = vehicle
-        }
-        markers = lookup
-        val from = oldReport
-        val to = newReport
-        if (movingMarker != null && from != null && to != null) {
-            val marker = movingMarker
-            animateFloatValue(0f, 1f, animationSpec = tween(520)) { progress, _ ->
-                marker.position = LatLng(
-                    from.lat + (to.lat - from.lat) * progress,
-                    from.lon + (to.lon - from.lon) * progress,
-                )
+            val oldReport = previousReport
+            val newReport = selected?.takeIf { calls.size > 1 && validVehicles.size == 1 }
+            previousReport = newReport
+            val shouldGlide = animate && oldReport != null && newReport != null &&
+                oldReport.id == newReport.id && oldReport.tripId == newReport.tripId &&
+                (newReport.observedAt ?: 0L) > (oldReport.observedAt ?: Long.MAX_VALUE) &&
+                (oldReport.lat != newReport.lat || oldReport.lon != newReport.lon) &&
+                abs(oldReport.lat - newReport.lat) < .03 && abs(oldReport.lon - newReport.lon) < .03
+            var movingMarker: Marker? = null
+
+            desiredByKey.forEach { (key, vehicle) ->
+                val existing = vehicleMarkersByKey[key]
+                val isGlideTarget = shouldGlide && oldReport != null && vehicle == newReport
+                if (existing != null) {
+                    val (marker, prevVehicle) = existing
+                    if (prevVehicle.mode != vehicle.mode) {
+                        marker.setIcon(vehicleIcons.getValue(vehicle.mode))
+                    }
+                    if (isGlideTarget) {
+                        movingMarker = marker
+                    } else if (prevVehicle.lat != vehicle.lat || prevVehicle.lon != vehicle.lon) {
+                        marker.position = LatLng(vehicle.lat, vehicle.lon)
+                    }
+                    vehicleMarkersByKey[key] = marker to vehicle
+                } else {
+                    val position = if (isGlideTarget && oldReport != null) oldReport else vehicle
+                    val marker = ready.addMarker(
+                        MarkerOptions()
+                            .position(LatLng(position.lat, position.lon))
+                            .icon(vehicleIcons.getValue(vehicle.mode)),
+                    )
+                    if (isGlideTarget) movingMarker = marker
+                    vehicleMarkersByKey[key] = marker to vehicle
+                }
+            }
+            markers = vehicleMarkersByKey.values.associate { (marker, vehicle) -> marker.id to vehicle }
+
+            val from = oldReport
+            val to = newReport
+            if (movingMarker != null && from != null && to != null) {
+                val marker = movingMarker
+                animateFloatValue(0f, 1f, animationSpec = tween(520)) { progress, _ ->
+                    marker.position = LatLng(
+                        from.lat + (to.lat - from.lat) * progress,
+                        from.lon + (to.lon - from.lon) * progress,
+                    )
+                }
             }
         }
     }
@@ -1487,9 +1911,14 @@ private fun TimelineStopRow(
     }
 }
 
-private fun matchCurrentStop(journey: Journey?, vehicle: Vehicle?, isDemo: Boolean): Int? {
+private fun matchCurrentStop(
+    journey: Journey?,
+    vehicle: Vehicle?,
+    isDemo: Boolean,
+    nowMs: Long = System.currentTimeMillis(),
+): Int? {
     if (journey == null || vehicle == null) return null
-    if (vehicle.observedAt == null || System.currentTimeMillis() - vehicle.observedAt > 90_000L) return null
+    if (!isVehicleFresh(vehicle.observedAt, nowMs)) return null
     vehicle.stopId?.let { id ->
         val index = journey.calls.indexOfFirst { it.stop.id == id }
         if (index >= 0) return when (vehicle.currentStatus?.uppercase()) {
@@ -1531,9 +1960,9 @@ private fun distanceMeters(aLat: Double, aLon: Double, bLat: Double, bLon: Doubl
     return 6_371_000 * kotlin.math.sqrt(x * x + y * y)
 }
 
-private fun ageText(epoch: Long?): String {
+internal fun ageText(epoch: Long?, nowMs: Long = System.currentTimeMillis()): String {
     if (epoch == null) return "time unknown"
-    val seconds = ((System.currentTimeMillis() - epoch) / 1000).coerceAtLeast(0)
+    val seconds = ((nowMs - epoch) / 1000).coerceAtLeast(0)
     return when {
         seconds < 60 -> "${seconds}s"
         seconds < 3600 -> "${seconds / 60}m"
