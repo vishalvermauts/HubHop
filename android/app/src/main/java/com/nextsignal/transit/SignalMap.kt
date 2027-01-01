@@ -9,6 +9,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animate as animateFloatValue
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -46,6 +47,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
+import java.time.Instant
+import java.time.OffsetDateTime
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -276,6 +283,16 @@ fun LiveMapScreen(
         if (fresh && journey != null && chosenVehicle != null) estimateSegment(journey.calls, chosenVehicle) else null
     }
     val matchedStopIndex = reportedStopIndex ?: estimatedSegment
+    val liveSegmentFraction = remember(journey, chosenVehicle, matchedStopIndex, fresh, isDemo, nowMs) {
+        if (journey != null && matchedStopIndex != null && matchedStopIndex in 0 until routeCalls.lastIndex) {
+            computeSegmentFraction(
+                calls = routeCalls,
+                segmentIndex = matchedStopIndex,
+                vehicle = if (fresh || isDemo) chosenVehicle else null,
+                nowMs = nowMs,
+            )
+        } else null
+    }
     val animate = remember { ValueAnimator.areAnimatorsEnabled() }
     val defaultMode = journey?.mode?.name?.lowercase() ?: filter?.name?.lowercase() ?: "train"
     val unavailableNotice = remember(unavailableFeeds, journey) {
@@ -512,7 +529,8 @@ fun LiveMapScreen(
                         reportedStopIndex = reportedStopIndex,
                         isDark = isDark,
                         modifier = Modifier.fillMaxSize(),
-                        fresh = fresh,
+                        fresh = fresh || isDemo,
+                        segmentFraction = liveSegmentFraction,
                     )
                 } else if (networkDiagram) {
                     SydneyNetworkDiagram(
@@ -797,6 +815,7 @@ fun LiveMapScreen(
                 estimated = reportedStopIndex == null && estimatedSegment != null,
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 isDark = isDark,
+                vehicle = if (fresh || isDemo) chosenVehicle else null,
             )
         }
     }
@@ -903,6 +922,195 @@ internal fun cleanVehicleLocation(vehicle: Vehicle?, calls: List<Call>): String 
     }
 }
 
+internal fun parseStopEpoch(raw: String?): Long? {
+    if (raw.isNullOrBlank()) return null
+    return runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }
+        .recoverCatching { Instant.parse(raw).toEpochMilli() }
+        .getOrNull()
+}
+
+internal fun computeSegmentFraction(
+    calls: List<Call>,
+    segmentIndex: Int,
+    vehicle: Vehicle?,
+    nowMs: Long = System.currentTimeMillis(),
+): Float? {
+    if (segmentIndex !in 0 until calls.lastIndex) return null
+    val a = calls[segmentIndex]
+    val b = calls[segmentIndex + 1]
+
+    val gpsFraction: Float? = if (
+        vehicle != null &&
+        a.stop.lat != null && a.stop.lon != null &&
+        b.stop.lat != null && b.stop.lon != null
+    ) {
+        val latScale = 111_320.0
+        val lonScale = latScale * cos(Math.toRadians(vehicle.lat))
+        val ax = (a.stop.lon - vehicle.lon) * lonScale
+        val ay = (a.stop.lat - vehicle.lat) * latScale
+        val dx = (b.stop.lon - a.stop.lon) * lonScale
+        val dy = (b.stop.lat - a.stop.lat) * latScale
+        val lenSq = dx * dx + dy * dy
+        if (lenSq >= 100.0) {
+            val proj = (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0)
+            val dist = kotlin.math.hypot(ax + proj * dx, ay + proj * dy)
+            if (dist <= 400.0) proj.toFloat() else null
+        } else null
+    } else null
+
+    val depMs = parseStopEpoch(a.time)
+    val arrMs = parseStopEpoch(b.time)
+    val timeFraction: Float? = if (depMs != null && arrMs != null && arrMs > depMs) {
+        when {
+            nowMs <= depMs -> 0f
+            nowMs >= arrMs -> 1f
+            else -> ((nowMs - depMs).toDouble() / (arrMs - depMs).toDouble()).toFloat().coerceIn(0f, 1f)
+        }
+    } else null
+
+    return when {
+        gpsFraction != null && timeFraction != null -> {
+            if (gpsFraction in 0.03f..0.97f) gpsFraction else timeFraction
+        }
+        gpsFraction != null -> gpsFraction
+        timeFraction != null -> timeFraction
+        else -> null
+    }
+}
+
+internal data class TrackSnap(
+    val lat: Double,
+    val lon: Double,
+    val vertexIndex: Int,
+    val bearingDeg: Double,
+)
+
+internal fun bearingBetweenDegrees(aLat: Double, aLon: Double, bLat: Double, bLon: Double): Double {
+    val dLon = Math.toRadians(bLon - aLon)
+    val lat1 = Math.toRadians(aLat)
+    val lat2 = Math.toRadians(bLat)
+    val y = sin(dLon) * cos(lat2)
+    val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+    return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+}
+
+private fun nearestTrackVertex(points: List<Pair<Double, Double>>, lat: Double, lon: Double): Pair<Int, Double> {
+    var bestIdx = 0
+    var bestDist = Double.MAX_VALUE
+    points.forEachIndexed { idx, (pLat, pLon) ->
+        val d = distanceMeters(lat, lon, pLat, pLon)
+        if (d < bestDist) {
+            bestDist = d
+            bestIdx = idx
+        }
+    }
+    return bestIdx to bestDist
+}
+
+internal fun snapToTrack(
+    trackPoints: List<Pair<Double, Double>>,
+    lat: Double,
+    lon: Double,
+    maxSnapMeters: Double = 250.0,
+): TrackSnap? {
+    if (trackPoints.size < 2) return null
+    val latScale = 111_320.0
+    val lonScale = latScale * cos(Math.toRadians(lat))
+    var bestDist = Double.MAX_VALUE
+    var bestLat = lat
+    var bestLon = lon
+    var bestIdx = 0
+    var bestBearing = 0.0
+
+    for (i in 0 until trackPoints.lastIndex) {
+        val (aLat, aLon) = trackPoints[i]
+        val (bLat, bLon) = trackPoints[i + 1]
+        val ax = (aLon - lon) * lonScale
+        val ay = (aLat - lat) * latScale
+        val dx = (bLon - aLon) * lonScale
+        val dy = (bLat - aLat) * latScale
+        val lenSq = dx * dx + dy * dy
+        val t = if (lenSq > 0.01) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+        val dist = kotlin.math.hypot(ax + t * dx, ay + t * dy)
+        if (dist < bestDist) {
+            bestDist = dist
+            bestLat = aLat + (bLat - aLat) * t
+            bestLon = aLon + (bLon - aLon) * t
+            bestIdx = i
+            bestBearing = bearingBetweenDegrees(aLat, aLon, bLat, bLon)
+        }
+    }
+    if (bestDist > maxSnapMeters) return null
+    return TrackSnap(lat = bestLat, lon = bestLon, vertexIndex = bestIdx, bearingDeg = bestBearing)
+}
+
+internal fun sliceTrackSegment(
+    trackPoints: List<Pair<Double, Double>>,
+    aLat: Double,
+    aLon: Double,
+    bLat: Double,
+    bLon: Double,
+): List<Pair<Double, Double>> {
+    if (trackPoints.size < 2) return listOf(aLat to aLon, bLat to bLon)
+    val (idxA, distA) = nearestTrackVertex(trackPoints, aLat, aLon)
+    val (idxB, distB) = nearestTrackVertex(trackPoints, bLat, bLon)
+    if (distA > 600.0 || distB > 600.0 || idxA == idxB) {
+        return listOf(aLat to aLon, bLat to bLon)
+    }
+    val sub = if (idxA < idxB) {
+        trackPoints.subList(idxA, idxB + 1)
+    } else {
+        trackPoints.subList(idxB, idxA + 1).reversed()
+    }
+    return buildList(sub.size + 2) {
+        if (distanceMeters(aLat, aLon, sub.first().first, sub.first().second) > 20.0) add(aLat to aLon)
+        addAll(sub)
+        if (distanceMeters(bLat, bLon, sub.last().first, sub.last().second) > 20.0) add(bLat to bLon)
+    }
+}
+
+internal fun interpolateAlongTrack(
+    trackPoints: List<Pair<Double, Double>>,
+    fromLat: Double,
+    fromLon: Double,
+    toLat: Double,
+    toLon: Double,
+    progress: Float,
+): TrackSnap {
+    val t = progress.coerceIn(0f, 1f).toDouble()
+    val path = sliceTrackSegment(trackPoints, fromLat, fromLon, toLat, toLon)
+    if (path.size < 2) {
+        val lat = fromLat + (toLat - fromLat) * t
+        val lon = fromLon + (toLon - fromLon) * t
+        return TrackSnap(lat, lon, 0, bearingBetweenDegrees(fromLat, fromLon, toLat, toLon))
+    }
+    val segLengths = DoubleArray(path.lastIndex) { i ->
+        distanceMeters(path[i].first, path[i].second, path[i + 1].first, path[i + 1].second)
+    }
+    val total = segLengths.sum()
+    if (total <= 1.0) {
+        return TrackSnap(path.last().first, path.last().second, path.lastIndex, bearingBetweenDegrees(fromLat, fromLon, toLat, toLon))
+    }
+    val targetDist = total * t
+    var acc = 0.0
+    for (i in segLengths.indices) {
+        val len = segLengths[i]
+        if (acc + len >= targetDist || i == segLengths.lastIndex) {
+            val localT = if (len > 0.01) ((targetDist - acc) / len).coerceIn(0.0, 1.0) else 0.0
+            val a = path[i]
+            val b = path[i + 1]
+            return TrackSnap(
+                lat = a.first + (b.first - a.first) * localT,
+                lon = a.second + (b.second - a.second) * localT,
+                vertexIndex = i,
+                bearingDeg = bearingBetweenDegrees(a.first, a.second, b.first, b.second),
+            )
+        }
+        acc += len
+    }
+    return TrackSnap(toLat, toLon, path.lastIndex, bearingBetweenDegrees(fromLat, fromLon, toLat, toLon))
+}
+
 internal fun estimateSegment(calls: List<Call>, vehicle: Vehicle): Int? {
     val latScale = 111_320.0
     val lonScale = latScale * kotlin.math.cos(Math.toRadians(vehicle.lat))
@@ -957,6 +1165,16 @@ private fun GeographicMap(
         val factory = IconFactory.getInstance(context)
         VehicleMode.entries.associateWith { mode ->
             factory.fromBitmap(vehiclePin(mode, density))
+        }
+    }
+    val directionalIcons = remember(mapView, density) {
+        mutableMapOf<Pair<VehicleMode, Int>, org.maplibre.android.annotations.Icon>()
+    }
+    fun iconForDirectional(mode: VehicleMode, bearingDeg: Double): org.maplibre.android.annotations.Icon {
+        val bucket = (((bearingDeg / 15.0).let { kotlin.math.round(it).toInt() }) * 15) % 360
+        val normalized = if (bucket < 0) bucket + 360 else bucket
+        return directionalIcons.getOrPut(mode to normalized) {
+            IconFactory.getInstance(context).fromBitmap(directionalVehiclePin(mode, normalized.toFloat(), density))
         }
     }
     val stopIcons = remember(mapView, density) {
@@ -1280,9 +1498,10 @@ private fun GeographicMap(
 
             val stopPoints = validStopPointsWithCalls(calls)
             val stopsLatLng = stopPoints.map { LatLng(it.lat, it.lon) }
-            val trackPoints = path.mapNotNull { (lat, lon) ->
-                if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) LatLng(lat, lon) else null
+            val trackPairs = path.mapNotNull { (lat, lon) ->
+                if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) lat to lon else null
             }
+            val trackPoints = trackPairs.map { LatLng(it.first, it.second) }
             val polylinePoints = if (trackPoints.size >= 2) trackPoints else stopsLatLng
             if (polylinePoints.size >= 2) {
                 val firstCall = calls.firstOrNull()
@@ -1293,7 +1512,47 @@ private fun GeographicMap(
                     isDark = isDark,
                     fallback = Color(0xFF345587),
                 ).toArgbCompat()
-                routePolylines += ready.addPolyline(PolylineOptions().addAll(polylinePoints).color(routeColor).width(4f))
+
+                // Draw per-leg curved track colors when a journey has line changes (no straight-line triangles)
+                val distinctLegRuns = mutableListOf<Triple<IndexedStopPoint, IndexedStopPoint, Int>>()
+                if (stopPoints.size >= 2) {
+                    var runStart = stopPoints.first()
+                    var runColor = resolveRouteLineColor(
+                        line = runStart.call.line,
+                        mode = runStart.call.mode?.name?.lowercase() ?: routeMode,
+                        isDark = isDark,
+                        fallback = Color(0xFF345587),
+                    ).toArgbCompat()
+                    for (i in 1 until stopPoints.size) {
+                        val sp = stopPoints[i]
+                        val spColor = resolveRouteLineColor(
+                            line = sp.call.line,
+                            mode = sp.call.mode?.name?.lowercase() ?: routeMode,
+                            isDark = isDark,
+                            fallback = Color(0xFF345587),
+                        ).toArgbCompat()
+                        if (spColor != runColor) {
+                            distinctLegRuns += Triple(runStart, sp, runColor)
+                            runStart = sp
+                            runColor = spColor
+                        }
+                    }
+                    distinctLegRuns += Triple(runStart, stopPoints.last(), runColor)
+                }
+
+                if (distinctLegRuns.size > 1 && trackPairs.size >= 2) {
+                    distinctLegRuns.forEach { (startPt, endPt, legColor) ->
+                        val legLatLng = sliceTrackSegment(trackPairs, startPt.lat, startPt.lon, endPt.lat, endPt.lon)
+                            .map { LatLng(it.first, it.second) }
+                        if (legLatLng.size >= 2) {
+                            routePolylines += ready.addPolyline(PolylineOptions().addAll(legLatLng).color(legColor).width(4f))
+                        }
+                    }
+                } else {
+                    routePolylines += ready.addPolyline(PolylineOptions().addAll(polylinePoints).color(routeColor).width(4f))
+                }
+
+                // Highlight the active segment using the ACTUAL curved rail geometry (never a straight chord triangle!)
                 if (animate && activeIndex != null) {
                     val activePos = stopPoints.indexOfFirst { it.originalIndex == activeIndex }
                     if (activePos in 0 until stopPoints.lastIndex) {
@@ -1305,12 +1564,16 @@ private fun GeographicMap(
                             isDark = isDark,
                             fallback = Color(0xFFF37021),
                         ).toArgbCompat()
-                        routePolylines += ready.addPolyline(
-                            PolylineOptions()
-                                .add(LatLng(activePoint.lat, activePoint.lon), LatLng(nextPoint.lat, nextPoint.lon))
-                                .color(segColor)
-                                .width(5f),
-                        )
+                        val curvedActive = sliceTrackSegment(trackPairs, activePoint.lat, activePoint.lon, nextPoint.lat, nextPoint.lon)
+                            .map { LatLng(it.first, it.second) }
+                        if (curvedActive.size >= 2) {
+                            routePolylines += ready.addPolyline(
+                                PolylineOptions()
+                                    .addAll(curvedActive)
+                                    .color(segColor)
+                                    .width(5.5f),
+                            )
+                        }
                     }
                 }
                 val factory = IconFactory.getInstance(context)
@@ -1368,7 +1631,7 @@ private fun GeographicMap(
             }
         }
 
-        val vehiclesSignature = vehicles.map { "${it.source}:${it.id}:${it.lat}:${it.lon}:${it.observedAt}:${it.mode}" }
+        val vehiclesSignature = listOf("path:${path.size}") + vehicles.map { "${it.source}:${it.id}:${it.lat}:${it.lon}:${it.observedAt}:${it.mode}" }
         if (vehiclesSignature != lastVehiclesSignature) {
             lastVehiclesSignature = vehiclesSignature
             val validVehicles = vehicles.filter { it.lat in -90.0..90.0 && it.lon in -180.0..180.0 }
@@ -1383,6 +1646,9 @@ private fun GeographicMap(
                 }
             }
 
+            val trackPairs = path.mapNotNull { (lat, lon) ->
+                if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) lat to lon else null
+            }
             val oldReport = previousReport
             val newReport = selected?.takeIf { calls.size > 1 && validVehicles.size == 1 }
             previousReport = newReport
@@ -1392,27 +1658,41 @@ private fun GeographicMap(
                 (oldReport.lat != newReport.lat || oldReport.lon != newReport.lon) &&
                 abs(oldReport.lat - newReport.lat) < .03 && abs(oldReport.lon - newReport.lon) < .03
             var movingMarker: Marker? = null
+            val targetSnap = if (calls.size > 1 && validVehicles.size == 1 && newReport != null) {
+                snapToTrack(trackPairs, newReport.lat, newReport.lon, maxSnapMeters = 250.0)
+            } else null
 
             desiredByKey.forEach { (key, vehicle) ->
                 val existing = vehicleMarkersByKey[key]
                 val isGlideTarget = shouldGlide && oldReport != null && vehicle == newReport
+                val snappedForVehicle = if (vehicle == newReport) targetSnap else null
+                val renderedLat = snappedForVehicle?.lat ?: vehicle.lat
+                val renderedLon = snappedForVehicle?.lon ?: vehicle.lon
+                val renderedIcon = if (snappedForVehicle != null && animate) {
+                    iconForDirectional(vehicle.mode, snappedForVehicle.bearingDeg)
+                } else {
+                    vehicleIcons.getValue(vehicle.mode)
+                }
                 if (existing != null) {
                     val (marker, prevVehicle) = existing
-                    if (prevVehicle.mode != vehicle.mode) {
-                        marker.setIcon(vehicleIcons.getValue(vehicle.mode))
-                    }
+                    marker.setIcon(renderedIcon)
                     if (isGlideTarget) {
                         movingMarker = marker
-                    } else if (prevVehicle.lat != vehicle.lat || prevVehicle.lon != vehicle.lon) {
-                        marker.position = LatLng(vehicle.lat, vehicle.lon)
+                    } else if (prevVehicle.lat != vehicle.lat || prevVehicle.lon != vehicle.lon || snappedForVehicle != null) {
+                        marker.position = LatLng(renderedLat, renderedLon)
                     }
                     vehicleMarkersByKey[key] = marker to vehicle
                 } else {
-                    val position = if (isGlideTarget && oldReport != null) oldReport else vehicle
+                    val position = if (isGlideTarget && oldReport != null) {
+                        val oldSnap = snapToTrack(trackPairs, oldReport.lat, oldReport.lon, maxSnapMeters = 250.0)
+                        LatLng(oldSnap?.lat ?: oldReport.lat, oldSnap?.lon ?: oldReport.lon)
+                    } else {
+                        LatLng(renderedLat, renderedLon)
+                    }
                     val marker = ready.addMarker(
                         MarkerOptions()
-                            .position(LatLng(position.lat, position.lon))
-                            .icon(vehicleIcons.getValue(vehicle.mode)),
+                            .position(position)
+                            .icon(renderedIcon),
                     )
                     if (isGlideTarget) movingMarker = marker
                     vehicleMarkersByKey[key] = marker to vehicle
@@ -1420,15 +1700,26 @@ private fun GeographicMap(
             }
             markers = vehicleMarkersByKey.values.associate { (marker, vehicle) -> marker.id to vehicle }
 
+            // Uber-style smooth curved-track interpolation with heading rotation
             val from = oldReport
             val to = newReport
             if (movingMarker != null && from != null && to != null) {
                 val marker = movingMarker
-                animateFloatValue(0f, 1f, animationSpec = tween(520)) { progress, _ ->
-                    marker.position = LatLng(
-                        from.lat + (to.lat - from.lat) * progress,
-                        from.lon + (to.lon - from.lon) * progress,
-                    )
+                val fromSnap = snapToTrack(trackPairs, from.lat, from.lon, maxSnapMeters = 250.0)
+                val toSnap = targetSnap
+                val startLat = fromSnap?.lat ?: from.lat
+                val startLon = fromSnap?.lon ?: from.lon
+                val endLat = toSnap?.lat ?: to.lat
+                val endLon = toSnap?.lon ?: to.lon
+                var lastBucket = -1
+                animateFloatValue(0f, 1f, animationSpec = tween(1800, easing = FastOutSlowInEasing)) { progress, _ ->
+                    val step = interpolateAlongTrack(trackPairs, startLat, startLon, endLat, endLon, progress)
+                    marker.position = LatLng(step.lat, step.lon)
+                    val bucket = (((step.bearingDeg / 15.0).let { kotlin.math.round(it).toInt() }) * 15) % 360
+                    if (bucket != lastBucket) {
+                        lastBucket = bucket
+                        marker.setIcon(iconForDirectional(to.mode, step.bearingDeg))
+                    }
                 }
             }
         }
@@ -1491,6 +1782,49 @@ private fun vehiclePin(mode: VehicleMode, density: Float): Bitmap {
     paint.color = modeColorInt(mode)
     canvas.drawRoundRect(3f, 3f, 27f, 27f, 8f, 8f, paint)
     drawModeSilhouette(canvas, mode)
+    return bitmap
+}
+
+/** Uber-style circular live tracking puck with rotated direction pointer */
+private fun directionalVehiclePin(mode: VehicleMode, bearingDeg: Float, density: Float): Bitmap {
+    val size = (36 * density).toInt().coerceAtLeast(28)
+    val bitmap = createBitmap(size, size)
+    val canvas = android.graphics.Canvas(bitmap)
+    canvas.scale(size / 36f, size / 36f)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    // Rotated direction triangle pointing along bearing (0 deg = North / up)
+    canvas.save()
+    canvas.rotate(bearingDeg, 18f, 18f)
+    val arrow = AndroidPath().apply {
+        moveTo(18f, 1.5f)
+        lineTo(24.5f, 11.5f)
+        lineTo(11.5f, 11.5f)
+        close()
+    }
+    paint.color = android.graphics.Color.WHITE
+    paint.style = Paint.Style.FILL
+    canvas.drawPath(arrow, paint)
+    paint.color = modeColorInt(mode)
+    val innerArrow = AndroidPath().apply {
+        moveTo(18f, 3.6f)
+        lineTo(22.5f, 10.6f)
+        lineTo(13.5f, 10.6f)
+        close()
+    }
+    canvas.drawPath(innerArrow, paint)
+    canvas.restore()
+
+    // Crisp upright white-halo puck with mode silhouette
+    paint.color = android.graphics.Color.WHITE
+    canvas.drawCircle(18f, 18f, 12.8f, paint)
+    paint.color = modeColorInt(mode)
+    canvas.drawCircle(18f, 18f, 10.5f, paint)
+    canvas.save()
+    canvas.translate(6f, 6f)
+    canvas.scale(24f / 30f, 24f / 30f)
+    drawModeSilhouette(canvas, mode)
+    canvas.restore()
     return bitmap
 }
 
@@ -1710,14 +2044,38 @@ private fun StopTimeline(
     estimated: Boolean,
     modifier: Modifier = Modifier,
     isDark: Boolean = false,
+    vehicle: Vehicle? = null,
 ) {
     val listState = rememberLazyListState()
     var indicatorAlpha by remember { mutableFloatStateOf(0f) }
     var positioned by remember(calls.firstOrNull()?.stop?.id, calls.lastOrNull()?.stop?.id) { mutableStateOf(false) }
-    val movement = if (animate && currentIndex != null && currentIndex < calls.lastIndex) {
-        val transition = rememberInfiniteTransition(label = "Service progress")
-        transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "Forward direction")
-    } else null
+
+    // Real 1-second clock ticker for smooth time-based movement (NO fake 1.4s loop!)
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(animate, currentIndex) {
+        if (!animate || currentIndex == null || currentIndex >= calls.lastIndex) return@LaunchedEffect
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+
+    val targetFraction = remember(calls, currentIndex, vehicle, nowMs) {
+        if (currentIndex != null && currentIndex in 0 until calls.lastIndex) {
+            computeSegmentFraction(calls, currentIndex, vehicle, nowMs) ?: 0.15f
+        } else 0f
+    }
+    val smoothFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+        label = "segmentProgress",
+    )
+    val pulse by rememberInfiniteTransition(label = "livePuckPulse").animateFloat(
+        initialValue = 0.85f,
+        targetValue = 1.45f,
+        animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing), RepeatMode.Restart),
+        label = "livePuckRadius",
+    )
 
     LaunchedEffect(currentIndex, positioned) {
         if (currentIndex != null && !positioned && currentIndex in calls.indices) {
@@ -1762,7 +2120,19 @@ private fun StopTimeline(
                     val passed = currentIndex != null && index < currentIndex
                     val isCurrent = currentIndex == index
                     val isNext = currentIndex != null && index == currentIndex + 1
-                    TimelineStopRow(call, defaultMode, index, calls.lastIndex, passed, isCurrent, isNext, movement, estimated, isDark)
+                    TimelineStopRow(
+                        call = call,
+                        defaultMode = defaultMode,
+                        index = index,
+                        lastIndex = calls.lastIndex,
+                        passed = passed,
+                        current = isCurrent,
+                        next = isNext,
+                        segmentProgress = if (animate && currentIndex != null && currentIndex < calls.lastIndex) smoothFraction else null,
+                        pulse = if (animate) pulse else 1f,
+                        estimated = estimated,
+                        isDark = isDark,
+                    )
                 }
             }
             if (calls.size > 5 && indicatorAlpha > .01f) {
@@ -1798,7 +2168,8 @@ private fun TimelineStopRow(
     passed: Boolean,
     current: Boolean,
     next: Boolean,
-    movement: State<Float>?,
+    segmentProgress: Float?,
+    pulse: Float,
     estimated: Boolean,
     isDark: Boolean = false,
 ) {
@@ -1826,25 +2197,37 @@ private fun TimelineStopRow(
                 val top = if (index == 0) middle else 0f
                 val bottom = if (index == lastIndex) middle else size.height
                 drawLine(
-                    if (passed) lineColor.copy(alpha = .55f) else lineColor.copy(alpha = .35f),
+                    if (passed) lineColor.copy(alpha = .55f) else lineColor.copy(alpha = .32f),
                     Offset(x, top),
                     Offset(x, bottom),
                     3.dp.toPx(),
                 )
-                if ((current && index < lastIndex) || next) {
-                    val start = if (current) middle else 0f
-                    val end = if (current) size.height else middle
-                    drawLine(lineColor, Offset(x, start), Offset(x, end), 3.5.dp.toPx())
-                    val flowY = movement?.value?.let { size.height * it + if (current) middle else -middle }
-                    if (flowY != null && flowY in start..end) {
-                        drawLine(lineColor, Offset(x - 4.dp.toPx(), flowY - 4.dp.toPx()), Offset(x, flowY), 2.dp.toPx(), cap = StrokeCap.Round)
-                        drawLine(lineColor, Offset(x + 4.dp.toPx(), flowY - 4.dp.toPx()), Offset(x, flowY), 2.dp.toPx(), cap = StrokeCap.Round)
+                // Time- & GPS-driven progress fill + live gliding train puck (NO looping fake arrow!)
+                val prog = segmentProgress?.coerceIn(0f, 1f)
+                if (current && index < lastIndex && prog != null) {
+                    val endFill = if (prog <= 0.5f) middle + (size.height - middle) * (prog * 2f) else size.height
+                    drawLine(lineColor, Offset(x, middle), Offset(x, endFill), 3.8.dp.toPx())
+                    if (prog <= 0.5f) {
+                        val puckY = middle + (size.height - middle) * (prog * 2f)
+                        drawCircle(lineColor.copy(alpha = (1.45f - pulse).coerceIn(0f, 0.35f)), 9.dp.toPx() * pulse, Offset(x, puckY))
+                        drawCircle(Color.White, 6.2.dp.toPx(), Offset(x, puckY))
+                        drawCircle(lineColor, 4.4.dp.toPx(), Offset(x, puckY))
+                    }
+                } else if (next && prog != null) {
+                    if (prog > 0.5f) {
+                        val endFill = middle * ((prog - 0.5f) * 2f)
+                        drawLine(lineColor, Offset(x, 0f), Offset(x, endFill), 3.8.dp.toPx())
+                        drawCircle(lineColor.copy(alpha = (1.45f - pulse).coerceIn(0f, 0.35f)), 9.dp.toPx() * pulse, Offset(x, endFill))
+                        drawCircle(Color.White, 6.2.dp.toPx(), Offset(x, endFill))
+                        drawCircle(lineColor, 4.4.dp.toPx(), Offset(x, endFill))
                     }
                 }
             }
             Canvas(Modifier.size(16.dp)) {
                 val radius = size.minDimension / 2f
-                if (next && movement != null) drawCircle(lineColor.copy(alpha = .12f + .20f * movement.value), radius)
+                if (next && segmentProgress != null) {
+                    drawCircle(lineColor.copy(alpha = .12f + .16f * segmentProgress), radius)
+                }
                 drawCircle(if (current || next || call.isTransfer) lineColor else surface, radius * .48f)
                 drawCircle(if (current || next || call.isTransfer) lineColor else outlineVariant.takeIf { passed } ?: outline, radius * .48f, style = Stroke(1.5.dp.toPx()))
             }

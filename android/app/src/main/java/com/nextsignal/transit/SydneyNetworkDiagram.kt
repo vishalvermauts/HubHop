@@ -2,9 +2,11 @@ package com.nextsignal.transit
 
 import android.graphics.Paint
 import android.graphics.Typeface
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
@@ -565,6 +568,7 @@ internal fun JourneyCorridorDiagram(
     isDark: Boolean,
     modifier: Modifier = Modifier,
     fresh: Boolean = true,
+    segmentFraction: Float? = null,
 ) {
     val calls = journey.calls
     val bg = if (isDark) Color(0xFF14161A) else Color(0xFFF6F6F2)
@@ -573,6 +577,12 @@ internal fun JourneyCorridorDiagram(
     val dotFill = if (isDark) Color(0xFF1C1F24) else Color.White
     val twelve = LocalTwelveHourClock.current
     val activeIdx = (reportedStopIndex ?: matchedStopIndex)?.coerceIn(0, (calls.size - 1).coerceAtLeast(0))
+
+    val smoothFrac by animateFloatAsState(
+        targetValue = (segmentFraction ?: 0f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+        label = "corridorTrainProgress",
+    )
 
     val pulse by rememberInfiniteTransition(label = "corridorPulse").animateFloat(
         initialValue = 0.85f,
@@ -610,21 +620,26 @@ internal fun JourneyCorridorDiagram(
         }
     }
 
+    val approachStatus = corridorApproachStatus(vehicle, calls, activeIdx, fresh)
+    val showMovingPuck = activeIdx != null && activeIdx < calls.lastIndex && segmentFraction != null && vehicle != null && fresh
+
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
             .background(bg),
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .horizontalScroll(scrollState)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            contentAlignment = Alignment.CenterStart,
         ) {
-            // "Approaching" (live) or "Last seen" (stale) chip before the boarding stop when GPS is outside calls[0..n]
-            val approachStatus = corridorApproachStatus(vehicle, calls, activeIdx, fresh)
-            if (approachStatus != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // "Approaching" (live) or "Last seen" (stale) chip before the boarding stop when GPS is outside calls[0..n]
+                if (approachStatus != null) {
                 val statusColor = if (approachStatus.isLive) Color(0xFF1E9E5A) else Color(0xFFD97706)
                 val dotColor = if (approachStatus.isLive) trackColorDefault else Color(0xFFD97706)
                 Column(
@@ -862,6 +877,40 @@ internal fun JourneyCorridorDiagram(
                                 maxLines = 1,
                             )
                         }
+                    }
+                }
+            }
+            }
+            // Live gliding train puck centered on the 24.dp track line (y = +19.dp from 148.dp Column center)
+            if (showMovingPuck && activeIdx != null) {
+                val baseSlot = if (approachStatus != null) 1 else 0
+                val centerDp = ((baseSlot + activeIdx + smoothFrac) * 112f + 56f).dp
+                val puckColor = resolveRouteLineColor(
+                    line = calls[activeIdx].line ?: journey.line,
+                    mode = calls[activeIdx].mode?.name ?: journey.mode.name,
+                    isDark = isDark,
+                    fallback = trackColorDefault,
+                )
+                Box(
+                    modifier = Modifier
+                        .offset(x = centerDp - 14.dp, y = 19.dp)
+                        .size(28.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .size((18f * pulse).dp)
+                            .clip(CircleShape)
+                            .background(puckColor.copy(alpha = (1.45f - pulse).coerceIn(0f, 0.42f))),
+                    )
+                    Box(
+                        Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                            .padding(2.5.dp),
+                    ) {
+                        Box(Modifier.fillMaxSize().clip(CircleShape).background(puckColor))
                     }
                 }
             }

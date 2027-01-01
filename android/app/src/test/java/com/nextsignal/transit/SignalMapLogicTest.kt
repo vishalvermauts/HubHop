@@ -96,4 +96,58 @@ class SignalMapLogicTest {
         assertFalse(isModeAffectedByFeeds(VehicleMode.TRAIN, listOf("lightrail_iw")))
         assertNull(formatUnavailableFeedsNotice(emptyList()))
     }
+
+    @Test
+    fun `computeSegmentFraction uses real elapsed time and live GPS projection`() {
+        val calls = listOf(
+            Call(stop = Stop(id = "A", name = "Sefton", lat = -33.8852, lon = 151.0105), time = "2027-01-01T06:00:00Z"),
+            Call(stop = Stop(id = "B", name = "Regents Park", lat = -33.8842, lon = 151.0255), time = "2027-01-01T06:04:00Z"),
+        )
+        val t0 = parseStopEpoch("2027-01-01T06:00:00Z")!!
+        // At 1 min of 4 min trip -> 0.25
+        val quarter = computeSegmentFraction(calls, 0, vehicle = null, nowMs = t0 + 60_000L)
+        assertNotNull(quarter)
+        assertEquals(0.25f, quarter!!, 0.01f)
+        // Before departure -> 0.0, after arrival -> 1.0
+        assertEquals(0f, computeSegmentFraction(calls, 0, vehicle = null, nowMs = t0 - 30_000L)!!, 0.001f)
+        assertEquals(1f, computeSegmentFraction(calls, 0, vehicle = null, nowMs = t0 + 300_000L)!!, 0.001f)
+        // GPS halfway between A and B -> ~0.5
+        val midVehicle = Vehicle(
+            id = "v1", tripId = "t1", mode = VehicleMode.TRAIN,
+            lat = -33.8847, lon = 151.0180, observedAt = t0 + 60_000L,
+        )
+        val gpsMid = computeSegmentFraction(calls, 0, vehicle = midVehicle, nowMs = t0 + 60_000L)
+        assertEquals(0.5f, gpsMid!!, 0.05f)
+    }
+
+    @Test
+    fun `sliceTrackSegment follows curved rail points instead of straight chord`() {
+        val curvedTrack = listOf(
+            -33.8850 to 151.0100,
+            -33.8830 to 151.0150, // curve north
+            -33.8825 to 151.0200, // apex of curve
+            -33.8850 to 151.0250,
+        )
+        val sliced = sliceTrackSegment(curvedTrack, -33.8850, 151.0100, -33.8850, 151.0250)
+        assertEquals(4, sliced.size)
+        assertEquals(-33.8825, sliced[2].first, 0.0001)
+    }
+
+    @Test
+    fun `snapToTrack and interpolateAlongTrack keep vehicle on rail with bearing`() {
+        val track = listOf(
+            -33.8900 to 151.0000,
+            -33.8800 to 151.0000, // straight north (bearing ~0 deg)
+            -33.8800 to 151.0100, // turn east (bearing ~90 deg)
+        )
+        // Slight lateral offset (~45m east of north leg) snaps back onto track
+        val snapped = snapToTrack(track, -33.8850, 151.0005, maxSnapMeters = 250.0)
+        assertNotNull(snapped)
+        assertEquals(151.0000, snapped!!.lon, 0.0001)
+        assertEquals(0.0, snapped.bearingDeg, 2.0)
+
+        // Halfway along L-shaped track lands right at the corner
+        val mid = interpolateAlongTrack(track, -33.8900, 151.0000, -33.8800, 151.0100, 0.55f)
+        assertTrue(mid.bearingDeg in 80.0..100.0)
+    }
 }
