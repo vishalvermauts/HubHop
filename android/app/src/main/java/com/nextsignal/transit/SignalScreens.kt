@@ -70,6 +70,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -252,6 +253,23 @@ internal fun officialLineColors(line: String, mode: String): Pair<Color, Color> 
         code == "B1" -> Color(0xFFF6A800) to Color.Black
         loweredMode == "bus" || NUMERIC_BUS_LINE_REGEX.matches(code) -> Color(0xFF0082B8) to Color.White
         else -> Color(0xFFF37021) to Color.White
+    }
+}
+
+internal fun inferTransferLegMode(line: String, fallbackMode: String): String {
+    val code = extractLineCode(line, fallbackMode).uppercase()
+    return when {
+        code == "M1" || code == "METRO" -> "metro"
+        code.matches(Regex("^L[1-4]$")) || code == "NLR" -> "lightrail"
+        code == "MFF" || code == "STKN" || code.matches(Regex("^F\\d{1,2}$")) -> "ferry"
+        code == "B1" ||
+            NIGHT_RIDE_LINE_REGEX.containsMatchIn(code) ||
+            NUMERIC_BUS_LINE_REGEX.matches(code) ||
+            code.matches(Regex("^M\\d{2}$")) ||
+            code.matches(Regex("^\\d{2}[A-Z]\\d?$")) ||
+            code.matches(Regex("^\\d{2}[A-Z]{2}$")) -> "bus"
+        code.matches(Regex("^T[1-9]$")) || code in setOf("BMT", "CCN", "HUN", "SCO", "SHL") -> "train"
+        else -> fallbackMode
     }
 }
 
@@ -3271,7 +3289,7 @@ private fun StationInput(
         OutlinedTextField(
             value = query,
             onValueChange = onQueryChange,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().testTag("plan_input_$label"),
             label = { Text(label) },
             trailingIcon = if (query.isNotEmpty()) {
                 { ClearTextButton(onClearQuery) }
@@ -3285,7 +3303,12 @@ private fun StationInput(
                     .clip(RoundedCornerShape(12.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerLow),
             ) {
-                matches.take(5).forEach { SuggestionRow(it) { onSelect(it) } }
+                matches.take(5).forEachIndexed { idx, stop ->
+                    SuggestionRow(
+                        stop = stop,
+                        rowModifier = Modifier.testTag("plan_suggestion_${label}_$idx"),
+                    ) { onSelect(stop) }
+                }
             }
         }
     }
@@ -3382,7 +3405,12 @@ private fun NearbyHighlightCard(
 }
 
 @Composable
-private fun SuggestionRow(stop: Stop, approximate: Boolean = false, onClick: () -> Unit) {
+private fun SuggestionRow(
+    stop: Stop,
+    approximate: Boolean = false,
+    rowModifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val stopMode = stopGlyphMode(stop)
     val modeName = stopMode?.name?.lowercase().orEmpty()
     val distanceText = formatDistanceAway(stop.distanceMeters, approximate = approximate)
@@ -3391,7 +3419,7 @@ private fun SuggestionRow(stop: Stop, approximate: Boolean = false, onClick: () 
         distanceText,
     ).joinToString(" · ")
     Row(
-        Modifier
+        rowModifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 11.dp),

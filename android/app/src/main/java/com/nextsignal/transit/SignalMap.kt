@@ -2123,6 +2123,7 @@ private fun StopTimeline(
                     TimelineStopRow(
                         call = call,
                         defaultMode = defaultMode,
+                        nextCallMode = calls.getOrNull(index + 1)?.mode?.name?.lowercase(),
                         index = index,
                         lastIndex = calls.lastIndex,
                         passed = passed,
@@ -2163,6 +2164,7 @@ private fun StopTimeline(
 private fun TimelineStopRow(
     call: Call,
     defaultMode: String,
+    nextCallMode: String? = null,
     index: Int,
     lastIndex: Int,
     passed: Boolean,
@@ -2174,13 +2176,18 @@ private fun TimelineStopRow(
     isDark: Boolean = false,
 ) {
     val callMode = call.mode?.name?.lowercase() ?: defaultMode
+    val transferMode = if (call.isTransfer && !call.transferToLine.isNullOrBlank()) {
+        inferTransferLegMode(call.transferToLine, nextCallMode ?: callMode)
+    } else {
+        callMode
+    }
     val lineColor = resolveRouteLineColor(call.line, callMode, isDark, MaterialTheme.colorScheme.primary)
     val outline = MaterialTheme.colorScheme.outline
     val outlineVariant = MaterialTheme.colorScheme.outlineVariant
     val surface = MaterialTheme.colorScheme.surface
     val stopDisplayName = sanitizeRiderText(call.stop.name.substringBefore(',')).ifBlank { "Transit stop" }
     val arrPlat = formatPlatform(call.arrivalPlatform, callMode)
-    val depPlat = formatPlatform(call.departurePlatform ?: call.platform, callMode)
+    val depPlat = formatPlatform(call.departurePlatform ?: call.platform, transferMode)
         ?.takeIf { plat ->
             !call.stop.name.contains(plat, ignoreCase = true) && !plat.equals(stopDisplayName, ignoreCase = true)
         }
@@ -2254,7 +2261,7 @@ private fun TimelineStopRow(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    ModeBadge(call.transferToLine, callMode)
+                    ModeBadge(call.transferToLine, transferMode)
                     if (depPlat != null) {
                         Text("· $depPlat", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }

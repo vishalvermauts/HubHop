@@ -411,17 +411,22 @@ function stopFrom(value: TfnswLocation | undefined): Stop | null {
     value.disassembledName && !String(value.disassembledName).startsWith("undefined")
       ? String(value.disassembledName)
       : undefined;
-  const nameCandidates = [
+  // Sanitize BEFORE checking barePlatformOnly so strings like "undefined, Platform 1" or "Platform 2,"
+  // don't slip past the check and collapse to just "Platform 1" / "Platform 2".
+  const cleanedCandidates = [
     value.properties?.STOP_NAME_WITH_PLACE,
     value.properties?.STOP_NAME,
     rawDisassembled,
     value.name,
-  ].filter((c): c is string => typeof c === "string" && c.trim().length > 0);
-  const rawName =
-    nameCandidates.find((c) => !barePlatformOnly(c)) ??
-    nameCandidates[0] ??
-    value.id;
-  const name = sanitizeRiderText(String(rawName ?? "")) ?? sanitizeRiderText(value.name) ?? "Transit Stop";
+    value.parent?.disassembledName,
+    value.parent?.name,
+  ]
+    .map((c) => sanitizeRiderText(c))
+    .filter((c): c is string => Boolean(c));
+  const name =
+    cleanedCandidates.find((c) => !barePlatformOnly(c)) ??
+    cleanedCandidates[0] ??
+    "Transit Stop";
   const modes = extractLocationModes(value);
   const primaryMode = modes[0];
   const isHub = isHubLocation(name, id, modes);
@@ -656,6 +661,10 @@ export function normalizeTripJourney(
       (prev.stop.id === stop.id ||
         prev.stop.name.split(",")[0].trim().toLowerCase() === stop.name.split(",")[0].trim().toLowerCase());
     if (sameStop && prev) {
+      const barePlatformRe = /^(?:platform|stand|wharf|bay|gate)\s+[A-Z0-9-]+$/i;
+      if (barePlatformRe.test(prev.stop.name.trim()) && !barePlatformRe.test(stop.name.trim())) {
+        prev.stop = { ...prev.stop, name: stop.name };
+      }
       if (opts.isTransfer) prev.isTransfer = true;
       if (opts.arrivalPlatform) prev.arrivalPlatform = opts.arrivalPlatform;
       if (opts.departurePlatform) {

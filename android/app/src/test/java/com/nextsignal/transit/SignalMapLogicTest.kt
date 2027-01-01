@@ -150,4 +150,21 @@ class SignalMapLogicTest {
         val mid = interpolateAlongTrack(track, -33.8900, 151.0000, -33.8800, 151.0100, 0.55f)
         assertTrue(mid.bearingDeg in 80.0..100.0)
     }
+
+    @Test
+    fun `inferTransferLegMode maps bus transfers to Stand and bus color`() {
+        assertEquals("bus", inferTransferLegMode("90T4", "train"))
+        assertEquals("bus", inferTransferLegMode("81SC", "train"))
+        assertEquals("bus", inferTransferLegMode("M90", "train"))
+        assertEquals("bus", inferTransferLegMode("333", "train"))
+        assertEquals("bus", inferTransferLegMode("N50", "train"))
+        assertEquals("train", inferTransferLegMode("T1", "train"))
+        assertEquals("metro", inferTransferLegMode("M1", "train"))
+        assertEquals("ferry", inferTransferLegMode("F1", "train"))
+
+        assertEquals("Stand C", formatPlatform("C", inferTransferLegMode("90T4", "train")))
+        assertEquals("Stand G", formatPlatform("G", inferTransferLegMode("M90", "train")))
+        assertEquals("Stand A", formatPlatform("A", inferTransferLegMode("333", "train")))
+        assertEquals("Platform 11", formatPlatform("11", inferTransferLegMode("BMT", "train")))
+    }
 }
